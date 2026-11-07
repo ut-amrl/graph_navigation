@@ -21,6 +21,7 @@
 #include <sensor_msgs/msg/point_cloud.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/empty.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -47,13 +48,13 @@
 #include "navigation.h"
 #include "navigation_flags.h"
 #include "navigation_types.h"
-#include "shared/math/geometry.h"
-#include "shared/math/gps_util.h"
-#include "shared/math/math_util.h"
-#include "shared/ros/ros_helpers.h"
-#include "shared/ros/ros_macros.h"
-#include "shared/util/helpers.h"
-#include "shared/util/timer.h"
+#include "math/geometry.h"
+#include "math/gps_util.h"
+#include "math/math_util.h"
+#include "ros/ros_helpers.h"
+#include "ros/ros_macros.h"
+#include "util/helpers.h"
+#include "util/timer.h"
 #include "visualization/ros_visualization.h"
 #include "visualization/visualization.h"
 
@@ -67,7 +68,7 @@
 #include <vector>
 
 // Third Party Libraries
-#include <cv_bridge/cv_bridge.h>
+#include <cv_bridge/cv_bridge.hpp>
 
 #include <opencv2/opencv.hpp>
 
@@ -132,6 +133,7 @@ CONFIG_STRING(gps_topic, "OSMPlannerParameters.gps_topic");
 CONFIG_STRING(gps_goals_topic, "OSMPlannerParameters.gps_goals_topic");
 CONFIG_STRING(init_topic, "NavigationParameters.init_topic");
 CONFIG_STRING(enable_topic, "NavigationParameters.enable_topic");
+CONFIG_STRING(language_goal_topic, "NavigationParameters.language_goal_topic");
 
 // Convenience: convert rclcpp::Time to seconds.
 inline double to_seconds(const rclcpp::Time &t) { return t.seconds(); }
@@ -228,6 +230,7 @@ class Ros2AdapterImpl : public RosAdapter {
         PublishMissionStatus();
         PublishLocalization();
         PublishGlobalPlan();
+        DrawRawMemoPlan();
 
         if (nav_succeeded) {
           PublishForwardPredictedPCL(nav->GetPredictedCloud());
@@ -240,13 +243,6 @@ class Ros2AdapterImpl : public RosAdapter {
           PublishVisualizationMarkers();
           PublishPath();
           PublishNextGPSGoal();
-
-          // Update message headers with current time.
-          now = GET_TIME();
-          local_viz_msg_.header.stamp = now;
-          global_viz_msg_.header.stamp = now;
-          viz_pub_->publish(local_viz_msg_);
-          viz_pub_->publish(global_viz_msg_);
 
           // Optionally, if using a cost map evaluator, get and publish
           if (params_.evaluator_type == "cost_map" ||
@@ -284,6 +280,12 @@ class Ros2AdapterImpl : public RosAdapter {
             }
           }
         }
+        // Raw-plan diagnostics remain visible even when navigation cannot track.
+        now = GET_TIME();
+        local_viz_msg_.header.stamp = now;
+        global_viz_msg_.header.stamp = now;
+        viz_pub_->publish(local_viz_msg_);
+        viz_pub_->publish(global_viz_msg_);
       }
       rate.sleep();
     }
@@ -516,6 +518,18 @@ class Ros2AdapterImpl : public RosAdapter {
     return carrotPose;
   }
 
+  void DrawRawMemoPlan() {
+    if (auto nav = navigation_.lock()) {
+      CarrotPlan raw;
+      double age_s = 0.;
+      if (!nav->GetRawWaypointPlan(raw, age_s)) return;
+      if (age_s < -0.1 || age_s > params_.carrot_max_age_s) return;
+      for (size_t i = 1; i < raw.path.size(); ++i) {
+        visualization::DrawLine(raw.path[i - 1], raw.path[i], 0x00FFFF, local_viz_msg_);
+      }
+    }
+  }
+
   void PublishPath() {
     if (auto nav = navigation_.lock()) {
       auto path = nav->GetPlanPath();
@@ -550,16 +564,16 @@ class Ros2AdapterImpl : public RosAdapter {
         if (foundCarrot) {
           carrot_pub_->publish(CarrotToPoseStamped(carrot));
         }
-        CarrotPlan carrot_plan;
-        bool foundCarrotPlan = nav->GetCarrotPlan(carrot_plan);
-        if (foundCarrotPlan) {
-          ros_visualization::CarrotPlanToMarkerArray(carrot_plan_pub_,
-                                                     "base_link", carrot_plan);
-        }
         bool foundGlobalCarrot = nav->GetGlobalCarrot(carrot);
         if (foundGlobalCarrot) {
           visualization::DrawCross(carrot, 0.2f, 0x10E000, global_viz_msg_);
         }
+      }
+      // RViz tracking markers are separate from the single raw prediction line in Webviz.
+      CarrotPlan carrot_plan;
+      if (nav->GetCarrotPlan(carrot_plan)) {
+        ros_visualization::CarrotPlanToMarkerArray(carrot_plan_pub_,
+                                                   "base_link", carrot_plan);
       }
     }
   }
@@ -607,7 +621,7 @@ class Ros2AdapterImpl : public RosAdapter {
 
     auto ackermann_msg = TwistToAckermann(drive_msg);
     ackermann_drive_pub_->publish(ackermann_msg);
-    twist_drive_pub_->publish(drive_msg);
+    twist_drive_pub_->publish(drive_msg.twist);  // plain Twist: what the joystick node mux subscribes to
 
     // This command is going to take effect system latency period after. Hence
     // modify the timestamp to reflect the time when it will take effect.
@@ -639,7 +653,7 @@ class Ros2AdapterImpl : public RosAdapter {
 
   // ---------------- Publishers (ROS2) ----------------
   rclcpp::Publisher<AckermannCurvatureDriveMsg>::SharedPtr ackermann_drive_pub_;
-  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_drive_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr twist_drive_pub_;
   rclcpp::Publisher<MissionStatusMsg>::SharedPtr mission_status_pub_;
   rclcpp::Publisher<NavStatusMsg>::SharedPtr status_pub_;
   rclcpp::Publisher<VisualizationMsg>::SharedPtr viz_pub_;
@@ -664,6 +678,7 @@ class Ros2AdapterImpl : public RosAdapter {
   rclcpp::Subscription<amrl_msgs::msg::Localization2DMsg>::SharedPtr
       goto_amrl_sub_;
   rclcpp::Subscription<Empty>::SharedPtr reset_nav_goals_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr language_goal_sub_;
   rclcpp::Subscription<Bool>::SharedPtr enabler_sub_;
   rclcpp::Subscription<Bool>::SharedPtr halt_sub_;
   rclcpp::Subscription<Pose2Df>::SharedPtr override_sub_;
@@ -678,7 +693,7 @@ class Ros2AdapterImpl : public RosAdapter {
     ackermann_drive_pub_ = node_->create_publisher<AckermannCurvatureDriveMsg>(
         "ackermann_curvature_drive", 10);
 
-    twist_drive_pub_ = node_->create_publisher<geometry_msgs::msg::TwistStamped>(
+    twist_drive_pub_ = node_->create_publisher<geometry_msgs::msg::Twist>(
         FLAGS_twist_drive_topic, 10);
 
     mission_status_pub_ = node_->create_publisher<MissionStatusMsg>(
@@ -739,16 +754,19 @@ class Ros2AdapterImpl : public RosAdapter {
         std::bind(&Ros2AdapterImpl::EnablerCallback, this,
                   std::placeholders::_1));
 
+    // Sensor inputs are best-effort: that matches both reliable and best-effort publishers (drivers differ).
+    const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(10);
+
     // 1) Odom
     odometry_sub_ = node_->create_subscription<Odometry>(
-        CONFIG_odom_topic, 10,
+        CONFIG_odom_topic, sensor_qos,
         std::bind(&Ros2AdapterImpl::OdometryCallback, this,
                   std::placeholders::_1));
 
     // 2) Laser topics
     for (const auto &topic : CONFIG_laser_topics) {
       auto sub = node_->create_subscription<LaserScan>(
-          topic, 10, [this, topic](const LaserScan::SharedPtr msg) {
+          topic, sensor_qos, [this, topic](const LaserScan::SharedPtr msg) {
             this->LaserCallback(msg, topic);
           });
       laser_subs_.push_back(sub);
@@ -756,7 +774,7 @@ class Ros2AdapterImpl : public RosAdapter {
 
     // 3) Image
     image_sub_ = node_->create_subscription<CompressedImage>(
-        CONFIG_image_topic, 10,
+        CONFIG_image_topic, sensor_qos,
         std::bind(&Ros2AdapterImpl::CompressedImageCallback, this,
                   std::placeholders::_1));
 
@@ -771,6 +789,15 @@ class Ros2AdapterImpl : public RosAdapter {
         std::bind(&Ros2AdapterImpl::ResetNavGoalsCallback, this,
                   std::placeholders::_1));
 
+    // 7) Text goal (std_msgs/String), e.g. webviz's task box
+    if (!CONFIG_language_goal_topic.empty()) {
+      language_goal_sub_ = node_->create_subscription<std_msgs::msg::String>(
+          CONFIG_language_goal_topic, 10,
+          [this](const std_msgs::msg::String::SharedPtr msg) {
+            if (auto nav = navigation_.lock()) nav->SetLanguageGoal(msg->data);
+          });
+    }
+
     // 8) Halt
     halt_sub_ = node_->create_subscription<Bool>(
         "halt_robot", 1,
@@ -784,7 +811,7 @@ class Ros2AdapterImpl : public RosAdapter {
 
     // 10) GPS
     gps_sub_ = node_->create_subscription<GPSMsg>(
-        CONFIG_gps_topic, 1,
+        CONFIG_gps_topic, rclcpp::SensorDataQoS().keep_last(1),
         std::bind(&Ros2AdapterImpl::GPSCallback, this, std::placeholders::_1));
 
     LOG_INFO("ROS2 subscriptions set up.");

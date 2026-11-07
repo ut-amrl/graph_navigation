@@ -4,7 +4,7 @@
 #include <config_reader/config_reader.h>
 #include <glog/logging.h>
 #include <torch/script.h>
-#include "shared/ros/ros_macros.h"
+#include "ros/ros_macros.h"
 
 CONFIG_STRING(service_name, "DeepCostMapEvaluatorService.service_name");
 

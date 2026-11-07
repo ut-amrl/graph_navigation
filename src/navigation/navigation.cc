@@ -45,10 +45,10 @@
 #include "linear_evaluator.h"
 #include "motion_primitives.h"
 #include "nlohmann/json.hpp"
-#include "shared/math/geometry.h"
-#include "shared/math/math_util.h"
-#include "shared/util/helpers.h"
-#include "shared/util/timer.h"
+#include "math/geometry.h"
+#include "math/math_util.h"
+#include "util/helpers.h"
+#include "util/timer.h"
 #include "simple_queue.h"
 #include "terrain_evaluator.h"
 #include "terrain_evaluator2.h"
@@ -190,7 +190,7 @@ void Navigation::Initialize(const NavigationParameters& params,
     cost_map_evaluator->LoadModel();
     evaluator = (PathEvaluatorBase*)cost_map_evaluator;
   } else if (params_.evaluator_type == "linear") {
-    evaluator = (PathEvaluatorBase*)new LinearEvaluator();
+    evaluator = new LinearEvaluator(params_.carrot_planner_type == "learned");
   } else if (params_.evaluator_type == "cost_map_service") {
     printf("Using DeepCostMapEvaluatorService\n");
     evaluator = (PathEvaluatorBase*)new DeepCostMapEvaluatorService(params_);
@@ -207,7 +207,14 @@ void Navigation::Initialize(const NavigationParameters& params,
 
   CarrotBase* carrot_planner = nullptr;
   if (params_.carrot_planner_type == "service") {
-    carrot_planner = new CarrotService("/navigation/carrot_planner");
+    carrot_planner = new CarrotService("/navigation/carrot_planner",
+                                       params_.carrot_max_age_s,
+                                       params_.carrot_sync,
+                                       params_.carrot_reach_dist);
+  } else if (params_.carrot_planner_type == "learned") {
+    waypoint_planner_ = std::make_unique<WaypointPlannerService>(
+        params_.waypoint_action_name, params_.waypoint_timeout_s,
+        params_.waypoint_odom_frame, params_.waypoint_plan_frame);
   } else if (params_.carrot_planner_type == "geometric") {
     printf("Geometric carrot planner is built in\n");
   } else {
@@ -222,8 +229,12 @@ void Navigation::Initialize(const NavigationParameters& params,
   RecoveryServiceBase* recovery_service = nullptr;
   if (params_.recovery_type == "service") {
     recovery_service = new RecoveryService(params_);
+  } else if (params_.recovery_type == "none") {
+    recovery_service = new NoRecovery();
   } else {
-    printf("Only service calls are implemented for recovery behavior");
+    printf("Unknown recovery type %s (service, none)\n",
+           params_.recovery_type.c_str());
+    exit(1);
   }
   recovery_service_ = std::unique_ptr<RecoveryServiceBase>(recovery_service);
 
@@ -233,6 +244,11 @@ void Navigation::Initialize(const NavigationParameters& params,
 }
 
 void Navigation::InitializeOSM(const OSMPlannerParameters& params) {
+  if (params_.carrot_planner_type == "learned" &&
+      (params.osrm_path_resolution <= 0.0 || params_.waypoint_lookahead_m <= 0.0 ||
+       params_.waypoint_goal_tolerance_m <= 0.0 || params_.carrot_max_age_s <= 0.0)) {
+    throw std::invalid_argument("learned planner requires positive route spacing, lookahead, and plan maximum age");
+  }
   osm_params_ = params;
   osm_planner_ = OSMPlanner(params.osrm_file, params.osrm_path_resolution);
 }
@@ -272,13 +288,51 @@ MissionStatus Navigation::GetMissionStatus() {
   return mission_status_;
 }
 
+void Navigation::SetLanguageGoal(const std::string& text) {
+  std::string t = text;
+  const auto b = t.find_first_not_of(" \t\r\n");
+  t = (b == std::string::npos) ? "" : t.substr(b, t.find_last_not_of(" \t\r\n") - b + 1);
+  const bool stop = t.empty() || t == "stop" || t == "halt";
+  {
+    std::lock_guard<std::mutex> lock(language_goal_mutex_);
+    language_goal_ = stop ? "" : t;
+  }
+  if (stop) {
+    if (waypoint_planner_) waypoint_planner_->Reset();
+    latest_carrot_plan_.path.clear();
+    printf("Language goal cleared.\n");
+    return;
+  }
+  printf("Language goal: %s\n", t.c_str());
+  if (waypoint_planner_) waypoint_planner_->Reset();
+  latest_carrot_plan_.path.clear();
+  ++waypoint_route_revision_;
+  // A text goal replaces any GPS goal.
+  gps_nav_goals_loc_.clear();
+  plan_path_.clear();
+  local_target_.setZero();
+}
+
+bool Navigation::LanguageGoalActive() {
+  std::lock_guard<std::mutex> lock(language_goal_mutex_);
+  return !language_goal_.empty();
+}
+
 void Navigation::SetGPSNavGoals(const vector<GPSPoint>& goals) {
+  {
+    // A GPS goal replaces any text goal.
+    std::lock_guard<std::mutex> lock(language_goal_mutex_);
+    language_goal_.clear();
+  }
   state_machine_.SetState(StateConditions::kIsGoalAvailable, true);
   // Skip gps subgoal update if the goal is the same as the current goal
   if (gps_nav_goals_loc_ == goals) {
     return;
   }
   gps_nav_goals_loc_ = goals;
+  if (waypoint_planner_) waypoint_planner_->Reset();
+  latest_carrot_plan_.path.clear();
+  ++waypoint_route_revision_;
   gps_goal_index_ = GetNextGPSGlobalGoal(0);
   plan_path_.clear();
   mission_status_.mission_id++;
@@ -288,14 +342,21 @@ void Navigation::SetGPSNavGoals(const vector<GPSPoint>& goals) {
 }
 
 bool Navigation::GetNextGPSGoal(gps_util::GPSPoint& goal) {
-  if (gps_nav_goals_loc_.empty() || gps_goal_index_ >= 0) return false;
-  CHECK_GT(int(gps_nav_goals_loc_.size()), gps_goal_index_);
+  if (gps_goal_index_ < 0 || gps_goal_index_ >= int(gps_nav_goals_loc_.size()))
+    return false;
 
   goal = gps_nav_goals_loc_[gps_goal_index_];
   return true;
 }
 
 void Navigation::ResetNavGoals() {
+  if (waypoint_planner_) waypoint_planner_->Reset();
+  latest_carrot_plan_.path.clear();
+  ++waypoint_route_revision_;
+  {
+    std::lock_guard<std::mutex> lock(language_goal_mutex_);
+    language_goal_.clear();
+  }
   state_machine_.SetState(StateConditions::kIsGoalAvailable, false);
   nav_goal_loc_ = robot_loc_;
   nav_goal_angle_ = robot_angle_;
@@ -401,7 +462,8 @@ Affine2f Navigation::OdometryToUTMTransform(
   // Assumes that odom and gps_loc correspond to the same time
   // T^odom_utm = T^base_utm * (T^base_odom)^-1
   const auto& T_base_odom = odom.toAffine2f();
-  const auto& utm_vec = gps_translator_.GpsToGlobalCoord(gps_loc).cast<float>();
+  // Evaluate the cast before the returned Vector2d temporary is destroyed.
+  const Eigen::Vector2f utm_vec = gps_translator_.GpsToGlobalCoord(gps_loc).cast<float>();
   double utm_theta = gps_translator_.GpsToGlobalHeading(gps_loc);  // radians
 
   // Compute the transform from odom to gps
@@ -412,6 +474,7 @@ Affine2f Navigation::OdometryToUTMTransform(
 }
 
 void Navigation::UpdateOdometry(const Odom& msg) {
+  last_odometry_update_ = std::chrono::steady_clock::now();
   t_odometry_ = msg.time;
   latest_odom_msg_ = msg;
   PruneLatencyQueue();
@@ -658,8 +721,6 @@ std::vector<Vector2d> Navigation::GPSRouteToMap(
     map_route.emplace_back(gps_translator_.GpsToGlobalCoord(point));
   }
 
-  std::cout << std::endl;
-  // flush stdout to see the printout
   return map_route;
 }
 
@@ -673,7 +734,6 @@ vector<GPSPoint> Navigation::GlobalPlan(const GPSPoint& inital,
     const auto& route = osm_planner_.plan(start, subgoal);
     if (!route.empty()) {  // Only append if subpath is not empty
       printf("Route size: %d\n", int(route.size()));
-      std::cout << std::endl;
       path.insert(path.end(), route.begin(), route.end());
     }
     start = subgoal;
@@ -686,7 +746,6 @@ vector<GPSPoint> Navigation::GlobalPlan(const GPSPoint& inital,
 
   // Override planning domain with GPS points in map frame
   printf("Path size: %d\n", int(path.size()));
-  std::cout << std::endl;
   const auto& nodesd = this->GPSRouteToMap(path);
 
   vector<Vector2f> nodes(nodesd.size());
@@ -840,6 +899,11 @@ bool Navigation::GetGlobalPlan(std::vector<GPSPoint>& plan) const {
 }
 
 bool Navigation::GetLocalCarrotHeading(Vector2f& carrot, bool global) {
+  if (waypoint_planner_) {
+    if (!UpdateLearnedLocalTarget()) return false;
+    carrot = global ? Vector2f(robot_loc_ + Rotation2Df(robot_angle_) * local_target_) : local_target_;
+    return true;
+  }
   const bool kDebug = FLAGS_v > 3;
   if (gps_nav_goals_loc_.empty()) return false;
   if (gps_goal_index_ < 0 || gps_goal_index_ >= int(gps_nav_goals_loc_.size()))
@@ -1027,6 +1091,14 @@ void Navigation::RunObstacleAvoidance(Vector2f& vel_cmd, float& ang_vel_cmd) {
     local_target = override_target_;
   }
   // Handle evaluator specific updates
+  std::vector<Vector2f> reference;
+  if (waypoint_planner_ && params_.evaluator_type == "linear" && !latest_carrot_plan_.path.empty()) {
+    reference.push_back(waypoint_plan_origin_);
+    reference.insert(reference.end(), latest_carrot_plan_.path.begin(), latest_carrot_plan_.path.end());
+  }
+  const TrackingPolyline tracking_reference(reference, params_.max_free_path_length);
+  sampler_->reference_path_length = tracking_reference.Length();
+  evaluator_->SetReferencePath(reference, params_.max_free_path_length);
   sampler_->Update(robot_vel_, robot_omega_, local_target, fp_point_cloud_,
                    latest_image_);
   evaluator_->Update(robot_loc_, robot_angle_, robot_vel_, robot_omega_,
@@ -1071,6 +1143,14 @@ void Navigation::RunObstacleAvoidance(Vector2f& vel_cmd, float& ang_vel_cmd) {
     }
   }
   auto best_path = evaluator_->FindBest(paths);
+  if (tracking_reference.Valid() && best_path == nullptr) {
+    // Never replay a previous rollout when every current candidate is blocked.
+    vel_cmd.setZero();
+    ang_vel_cmd = 0.f;
+    best_option_.reset();
+    last_options_ = paths;
+    return;
+  }
   // printf("RunObstacleAvoidance(): best_path is null %d\n",
   //        best_path == nullptr);
   if (best_path == nullptr &&
@@ -1324,6 +1404,10 @@ vector<GraphDomain::State> Navigation::GetGlobalPath() {
 
 bool Navigation::GetCarrotPlan(CarrotPlan& plan) {
   if (latest_carrot_plan_.path.empty()) return false;
+  if (waypoint_planner_) {
+    plan = latest_carrot_plan_;  // already transformed into the current local frame
+    return true;
+  }
 
   // Transform carrot plan from global to local frame
   for (const auto& p : latest_carrot_plan_.path) {
@@ -1332,6 +1416,20 @@ bool Navigation::GetCarrotPlan(CarrotPlan& plan) {
   }
   plan.path_idx = 0;
   return true;
+}
+
+bool Navigation::GetRawWaypointPlan(CarrotPlan& plan, double& age_s) {
+  if (!waypoint_planner_ || !odom_initialized_) return false;
+  WaypointPlan original;
+  if (!waypoint_planner_->GetPlan(&original)) return false;
+  Eigen::Isometry3f current_pose = Eigen::Isometry3f::Identity();
+  current_pose.linear() = latest_odom_msg_.orientation.normalized().toRotationMatrix();
+  current_pose.translation() = latest_odom_msg_.position;
+  plan.path = TransformWaypointPlan(original, current_pose);
+  plan.path_idx = 0;
+  age_s = latest_odom_msg_.time - original.stamp + std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - last_odometry_update_).count();
+  return !plan.path.empty();
 }
 
 Eigen::Vector2f Navigation::GetIntermediateGoal() { return intermediate_goal_; }
@@ -1364,6 +1462,7 @@ int Navigation::GetNextGPSGlobalGoal(int start_goal_index) {
 }
 
 bool Navigation::IsGoalAvailable() {
+  if (LanguageGoalActive()) return true;
   if (gps_nav_goals_loc_.empty()) return false;
   if (gps_goal_index_ < 0 || gps_goal_index_ >= int(gps_nav_goals_loc_.size()))
     return false;
@@ -1446,6 +1545,36 @@ void Navigation::SetStateMachineConditions() {
   state_machine_.SetState(StateConditions::kIsGoalAvailable,
                           isGoalAvailable);  // halt if goal is not available
 
+  if (LanguageGoalActive()) {
+    // Text goal: the carrot service alone drives. A valid carrot means go;
+    // none (declined, expired, planner down) means halt until the next one.
+    const bool isCarrotValid = UpdateExternalLocalTarget();
+    state_machine_.SetState(StateConditions::kIsGoalAvailable, isCarrotValid);
+    state_machine_.SetState(StateConditions::kIsGlobalPathValid, true);
+    state_machine_.SetState(StateConditions::kIsGoalReached, false);
+    state_machine_.SetState(StateConditions::kIsGoalInFOV,
+                            IsGoalInFOV(local_target_));
+    state_machine_.SetState(StateConditions::kIsFailureDetectionUncertain,
+                            false);
+    state_machine_.SetState(StateConditions::kIsRecoveryNeeded, false);
+    return;
+  }
+
+  if (waypoint_planner_) {
+    // A missing/expired local plan sets local_target_ to zero. That must never
+    // be mistaken for reaching the mission's final GPS destination.
+    const bool reached = isGoalAvailable && !gps_nav_goals_loc_.empty() &&
+        gpsDistance(robot_gps_loc_, gps_nav_goals_loc_.back()) <= params_.waypoint_goal_tolerance_m;
+    const bool valid = isGoalAvailable && !reached && UpdateLearnedLocalTarget();
+    state_machine_.SetState(StateConditions::kIsGoalAvailable, valid);
+    state_machine_.SetState(StateConditions::kIsGlobalPathValid, true);
+    state_machine_.SetState(StateConditions::kIsGoalReached, reached);
+    state_machine_.SetState(StateConditions::kIsGoalInFOV, valid && IsGoalInFOV(local_target_));
+    state_machine_.SetState(StateConditions::kIsFailureDetectionUncertain, false);
+    state_machine_.SetState(StateConditions::kIsRecoveryNeeded, false);
+    return;
+  }
+
   // if goal is available
   if (isGoalAvailable) {
     bool isGlobalPathValid = PlanStillValid();
@@ -1502,6 +1631,103 @@ void Navigation::SetStateMachineConditions() {
   }
 }
 
+bool Navigation::UpdateExternalLocalTarget() {
+  if (waypoint_planner_) return UpdateLearnedLocalTarget();
+  std::string task;
+  {
+    std::lock_guard<std::mutex> lock(language_goal_mutex_);
+    task = language_goal_;
+  }
+  if (carrot_planner_ == nullptr) return false;
+  // The request's pose is a hint (straight ahead); planners driven by text
+  // ignore it.
+  CarrotPlan plan;
+  if (!carrot_planner_->TryGetCarrot(Vector2f(params_.carrot_dist, 0.0f),
+                                     latest_odom_msg_, task, &plan) ||
+      plan.path.empty()) {
+    local_target_.setZero();
+    return false;
+  }
+  local_target_ = plan.path[plan.path_idx];
+  latest_carrot_plan_ = plan;
+  return true;
+}
+
+bool Navigation::UpdateLearnedLocalTarget() {
+  std::string task;
+  {
+    std::lock_guard<std::mutex> lock(language_goal_mutex_);
+    task = language_goal_;
+  }
+  nav_msgs::msg::Path route;
+  geometry_msgs::msg::PoseStamped goal;
+  goal.header.frame_id = params_.waypoint_odom_frame;
+  goal.pose.orientation.w = 1.0;
+  route.header.frame_id = params_.waypoint_odom_frame;
+  // Stable for the life of the route: deployment uses this identity to retain
+  // progress through loops. Per-request odometry transforms do not reset it.
+  route.header.stamp.sec = static_cast<int32_t>(waypoint_route_revision_ / 1000000000ULL);
+  route.header.stamp.nanosec = static_cast<uint32_t>(waypoint_route_revision_ % 1000000000ULL);
+  if (task.empty()) {
+    if (gps_nav_goals_loc_.empty() || !gps_initialized_ || odom_history_.empty()) return false;
+    ReplanAndSetNextNavGoal(false);
+    // GPS map coordinates -> odom, synchronized to the GPS observation rather
+    // than treating latitude/longitude or map coordinates as robot-local xy.
+    Eigen::Affine2f T_base_map, T_base_odom;
+    GetCompensatedOdomUTMTransform(T_base_map, T_base_odom);
+    const Eigen::Affine2f T_map_odom = T_base_odom * T_base_map.inverse();
+    for (const auto& gps : gps_nav_goals_loc_) {
+      const Vector2f point = T_map_odom * gps_translator_.GpsToGlobalCoord(gps).cast<float>();
+      geometry_msgs::msg::PoseStamped pose;
+      pose.header = route.header;
+      pose.pose.position.x = point.x();
+      pose.pose.position.y = point.y();
+      pose.pose.orientation.w = 1.0;
+      route.poses.push_back(pose);
+    }
+    goal = route.poses.back();
+  } else {
+    // Text-only goals have no OSM route. A robot-local hint lets deployment
+    // build a centred straight route, while the instruction carries the task.
+    goal.header.frame_id = params_.waypoint_plan_frame;
+    goal.pose.position.x = params_.carrot_dist;
+  }
+  waypoint_planner_->RequestPlan(goal, route, task);
+  WaypointPlan original;
+  if (!waypoint_planner_->GetPlan(&original)) {
+    latest_carrot_plan_.path.clear();
+    local_target_.setZero();
+    return false;
+  }
+  const double odom_delay = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - last_odometry_update_).count();
+  const double age = latest_odom_msg_.time - original.stamp + odom_delay;
+  if (age < -0.1 || (params_.carrot_max_age_s > 0.0 && age > params_.carrot_max_age_s)) {
+    LOG_EVERY_N(WARNING, 20) << "Memo plan cannot be tracked: observation age "
+        << age << " s (allowed -0.1 to " << params_.carrot_max_age_s
+        << " s); check sensor timestamps and inference latency";
+    latest_carrot_plan_.path.clear();
+    local_target_.setZero();
+    return false;
+  }
+  Eigen::Isometry3f current_pose = Eigen::Isometry3f::Identity();
+  current_pose.linear() = latest_odom_msg_.orientation.normalized().toRotationMatrix();
+  current_pose.translation() = latest_odom_msg_.position;
+  // T_current_image = inverse(T_odom_current) * T_odom_image. Keep the cached
+  // plan untouched; recompute from its image-time pose on every control tick.
+  latest_carrot_plan_.path = TransformWaypointPlan(original, current_pose);
+  waypoint_plan_origin_ = (current_pose.inverse() * original.image_pose).translation().head<2>();
+  latest_carrot_plan_.path_idx = static_cast<int>(WaypointTrackingIndex(
+      latest_carrot_plan_.path, params_.waypoint_lookahead_m));
+  if (latest_carrot_plan_.path.empty() || latest_carrot_plan_.path.back().norm() <= params_.carrot_reach_dist) {
+    latest_carrot_plan_.path.clear();  // raw cache remains available for diagnostics
+    local_target_.setZero();
+    return false;
+  }
+  local_target_ = latest_carrot_plan_.path[latest_carrot_plan_.path_idx];
+  return true;
+}
+
 bool Navigation::UpdateLocalTarget() {
   /**
   Class Modifications: local_target_, plan_path_: intermediate plan
@@ -1556,11 +1782,13 @@ bool Navigation::Run(const double& time, Vector2f& cmd_vel,
     if (kDebug) printf("Odometry not initialized\n");
     return false;
   }
-  if (!gps_initialized_) {
+  // A text goal needs only odometry; GPS goals need the GPS fix.
+  const bool language_goal = LanguageGoalActive();
+  if (!language_goal && !gps_initialized_) {
     if (kDebug) printf("GPS not initialized\n");
     return false;
   }
-  if (!gps_translator_.Initialized()) {
+  if (!language_goal && !gps_translator_.Initialized()) {
     if (kDebug) printf("GPS translator not initialized\n");
     return false;
   }

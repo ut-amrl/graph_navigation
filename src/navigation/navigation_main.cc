@@ -36,7 +36,7 @@
 
 // Submodules from shared
 #include "config_reader/config_reader.h"
-#include "shared/util/helpers.h"
+#include "util/helpers.h"
 
 using navigation::MotionLimits;
 using navigation::Navigation;
@@ -68,7 +68,8 @@ DEFINE_string(map, "UT_Campus", "Name of navigation map file");
 
 DEFINE_string(twist_drive_topic, "navigation/cmd_vel", "Drive Command Topic");
 DEFINE_bool(do_intermed, false, "Use intermediate goals or not");
-DEFINE_bool(no_joystick, true, "Use joystick or not");
+DEFINE_bool(no_joystick, false,
+            "Ignore the joystick's autonomy_arbiter/enabled and always drive");
 DEFINE_bool(debug_images, false, "Show debug images");
 DEFINE_bool(simulate, false, "Simulate robot");
 
@@ -84,7 +85,7 @@ void SignalHandler(int) {
 }
 
 inline std::string GetMapPath(const std::string& dir, const std::string& name) {
-  return dir + "/maps/" + name + "/" + name + ".navigation.json";
+  return dir + "/" + name + "/" + name + ".navigation.json";  // amrl_maps share/<map>/
 }
 
 inline std::string GetDeprecatedMapPath(const std::string& dir,
@@ -132,27 +133,33 @@ int LoadCameraCalibrationCV(const std::string& calibration_file,
   }
 
   node = camera_settings["R"];
-  if (!node.empty() && rectification_mat_ptr != nullptr) {
+  if (rectification_mat_ptr == nullptr) {
+    // The linear evaluator does not rectify camera images.
+  } else if (!node.empty()) {
     *rectification_mat_ptr = node.mat();
   } else {
     std::cerr << "Camera rectification matrix not read! Check configuration "
-                 "file is in default yaml format.";
+                 "file is in default yaml format.\n";
   }
 
   node = camera_settings["P"];
-  if (!node.empty() && new_camera_mat_ptr != nullptr) {
+  if (new_camera_mat_ptr == nullptr) {
+    // Only image-based cost-map evaluation needs this matrix.
+  } else if (!node.empty()) {
     *new_camera_mat_ptr = node.mat();
   } else {
     std::cerr << "Camera new camera matrix not read! Check configuration file "
-                 "is in default yaml format.";
+                 "is in default yaml format.\n";
   }
 
   node = camera_settings["W"];
-  if (!node.empty() && projection_mat_ptr != nullptr) {
+  if (projection_mat_ptr == nullptr) {
+    // Only image-based cost-map evaluation needs this matrix.
+  } else if (!node.empty()) {
     *projection_mat_ptr = node.mat();
   } else {
     std::cerr << "Camera projection matrix not read! Check configuration file "
-                 "is in default yaml format.";
+                 "is in default yaml format.\n";
   }
 
   return 0;
@@ -163,7 +170,9 @@ void LoadOSMPlannerConfig(navigation::OSMPlannerParameters* params) {
   CONFIG_DOUBLE(osrm_path_resolution,
                 "OSMPlannerParameters.osrm_path_resolution");
   config_reader::ConfigReader reader({FLAGS_robot_config});
-  params->osrm_file = kPackageDir + "/" + CONFIG_osrm_file;
+  params->osrm_file = CONFIG_osrm_file.rfind("/", 0) == 0
+                          ? CONFIG_osrm_file
+                          : kPackageDir + "/" + CONFIG_osrm_file;
   params->osrm_path_resolution = CONFIG_osrm_path_resolution;
 
   printf("Loading OSM planner config file %s\n", params->osrm_file.c_str());
@@ -201,6 +210,10 @@ void LoadConfig(navigation::NavigationParameters* params) {
   STRING_PARAM(model_path);
   STRING_PARAM(evaluator_type);
   STRING_PARAM(carrot_planner_type);
+  STRING_PARAM(language_goal_topic);
+  REAL_PARAM(carrot_max_age_s);
+  BOOL_PARAM(carrot_sync);
+  REAL_PARAM(carrot_reach_dist);
   STRING_PARAM(recovery_type);
   STRING_PARAM(camera_calibration_path);
   REAL_PARAM(local_costmap_resolution);
@@ -250,6 +263,27 @@ void LoadConfig(navigation::NavigationParameters* params) {
   params->model_path = CONFIG_model_path;
   params->evaluator_type = CONFIG_evaluator_type;
   params->carrot_planner_type = CONFIG_carrot_planner_type;
+  if (params->carrot_planner_type == "learned") {
+    // Register these only for learned configs; existing service/geometric
+    // robot configurations do not need a WaypointPlannerParameters section.
+    CONFIG_STRING(waypoint_action_name, "WaypointPlannerParameters.action_name");
+    CONFIG_STRING(waypoint_odom_frame, "WaypointPlannerParameters.odom_frame");
+    CONFIG_STRING(waypoint_plan_frame, "WaypointPlannerParameters.plan_frame");
+    CONFIG_DOUBLE(waypoint_timeout_s, "WaypointPlannerParameters.timeout_s");
+    CONFIG_FLOAT(waypoint_lookahead_m, "WaypointPlannerParameters.lookahead_m");
+    CONFIG_FLOAT(waypoint_goal_tolerance_m, "WaypointPlannerParameters.goal_tolerance_m");
+    config_reader::WaitForInit();
+    params->waypoint_action_name = CONFIG_waypoint_action_name;
+    params->waypoint_odom_frame = CONFIG_waypoint_odom_frame;
+    params->waypoint_plan_frame = CONFIG_waypoint_plan_frame;
+    params->waypoint_timeout_s = CONFIG_waypoint_timeout_s;
+    params->waypoint_lookahead_m = CONFIG_waypoint_lookahead_m;
+    params->waypoint_goal_tolerance_m = CONFIG_waypoint_goal_tolerance_m;
+  }
+  params->language_goal_topic = CONFIG_language_goal_topic;
+  params->carrot_max_age_s = CONFIG_carrot_max_age_s;
+  params->carrot_sync = CONFIG_carrot_sync;
+  params->carrot_reach_dist = CONFIG_carrot_reach_dist;
   params->recovery_type = CONFIG_recovery_type;
   params->local_costmap_resolution = CONFIG_local_costmap_resolution;
   params->max_inflation_radius = CONFIG_max_inflation_radius;
@@ -271,9 +305,17 @@ void LoadConfig(navigation::NavigationParameters* params) {
 
   // TODO Rather than loading camera homography from a file, compute it from
   // camera transformation info
-  LoadCameraCalibrationCV(CONFIG_camera_calibration_path, &params->K,
-                          &params->D, &params->H, &params->R, &params->P,
-                          &params->W);
+  // Relative paths are in the package's share dir, like the OSRM data.
+  const std::string calibration_path =
+      CONFIG_camera_calibration_path.rfind("/", 0) == 0
+          ? CONFIG_camera_calibration_path
+          : kPackageDir + "/" + CONFIG_camera_calibration_path;
+  const bool needs_rectification = params->evaluator_type == "cost_map_service";
+  LoadCameraCalibrationCV(calibration_path, &params->K,
+                          &params->D, &params->H,
+                          needs_rectification ? &params->R : nullptr,
+                          needs_rectification ? &params->P : nullptr,
+                          needs_rectification ? &params->W : nullptr);
 }
 
 int main(int argc, char** argv) {
@@ -320,8 +362,22 @@ int main(int argc, char** argv) {
   auto adapter = RosAdapter::create(nh, params);
 
   printf("Created ROS Adapter and Navigation Node\n");
-  navigation->Initialize(params, adapter, FLAGS_maps_dir, FLAGS_map);
-  navigation->InitializeOSM(osm_planner_params);
+  try {
+    navigation->Initialize(params, adapter, FLAGS_maps_dir, FLAGS_map);
+  } catch (const std::invalid_argument& error) {
+    std::cerr << "Invalid navigation configuration: " << error.what() << '\n';
+    return 1;
+  }
+  try {
+    navigation->InitializeOSM(osm_planner_params);
+  } catch (const std::exception& error) {
+    std::cerr << "Cannot initialize OSRM map " << osm_planner_params.osrm_file
+              << ": " << error.what()
+              << "\nBuild the pedestrian MLD dataset inside the deployment container with "
+                 "scripts/download_osm_texas.sh, or set OSMPlannerParameters.osrm_file "
+                 "to an existing dataset prefix.\n";
+    return 1;
+  }
   adapter->Initialize(navigation);
 
   printf("Initialized ROS Adapter and Navigation Node\n");

@@ -31,7 +31,7 @@
 #include "math/poses_2d.h"
 #include "eigen3/Eigen/Dense"
 
-#include "shared/math/math_util.h"
+#include "math/math_util.h"
 #include "motion_primitives.h"
 #include "navigation_parameters.h"
 

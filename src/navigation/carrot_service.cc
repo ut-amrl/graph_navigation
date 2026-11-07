@@ -1,4 +1,5 @@
 #include "carrot_service.h"
+#include <chrono>
 #include <stdexcept>
 #include <thread>
 
@@ -20,7 +21,15 @@
 // If you use GFlags for your carrot radius:
 DEFINE_double(carrot_radius, 8.0, "Radius of the carrot planner circle");
 
-CarrotService::CarrotService(const std::string& service_name) {
+double CarrotService::SteadyNow() {
+  return std::chrono::duration<double>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+CarrotService::CarrotService(const std::string& service_name,
+                             double max_age_s, bool sync, double reach_dist)
+    : max_age_s_(max_age_s), sync_(sync), reach_dist_(reach_dist) {
   #ifdef ROS1
   service_client_ = nh_.serviceClient<CarrotSrv>(service_name);
   #else
@@ -67,6 +76,8 @@ void CarrotService::processCarrotPath(const carrot_ros::PathMsg& path,
   // path is nav_msgs::Path in ROS1 or nav_msgs::msg::Path in ROS2
   if (path.poses.empty()) {
   LOG_ERROR("Carrot planner service returned an empty path");
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (clear_on_failure_) has_carrot_ = false;
   return;
   }
   navigation::CarrotPlan new_plan;
@@ -79,6 +90,7 @@ void CarrotService::processCarrotPath(const carrot_ros::PathMsg& path,
   std::lock_guard<std::mutex> lock(mutex_);
   latest_carrot_plan_ = new_plan;
   latest_odom_ = odom;
+  carrot_time_s_ = SteadyNow();
   has_carrot_ = true;
   }
   cv_.notify_all();
@@ -149,11 +161,28 @@ void CarrotService::RequestCarrotUpdate(const Eigen::Vector2f& local_waypoint,
     req.carrot.pose.position.x = local_waypoint.x();
     req.carrot.pose.position.y = local_waypoint.y();
     req.carrot.pose.orientation.w = 1.0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      req.task = request_task_;
+    }
 
     if (callCarrotPlannerService(req, res)) {
-      processCarrotPath(res.path, odom);
+      bool declined = false;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        declined = clear_on_failure_ && !res.success.data;
+      }
+      if (!declined) {
+        processCarrotPath(res.path, odom);
+      } else {
+        // Planner declined (rejected plan, no fresh data, ...).
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (clear_on_failure_) has_carrot_ = false;
+      }
     } else {
       LOG_ERROR("Failed to call carrot planner service (ROS2)!");
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (clear_on_failure_) has_carrot_ = false;
     }
     #endif
   } catch (const std::exception& e) {
@@ -164,4 +193,53 @@ void CarrotService::RequestCarrotUpdate(const Eigen::Vector2f& local_waypoint,
     std::lock_guard<std::mutex> lock(mutex_);
     service_request_ongoing_ = false;
   }
+}
+
+bool CarrotService::TryGetCarrot(const Eigen::Vector2f& local_carrot,
+                                 const navigation::Odom& odom,
+                                 const std::string& task,
+                                 navigation::CarrotPlan* plan) {
+  navigation::CarrotPlan latest;
+  navigation::Odom latest_odom;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    clear_on_failure_ = true;
+    if (task != request_task_) {
+      // New task: plans made for the old one no longer apply.
+      request_task_ = task;
+      has_carrot_ = false;
+    }
+    // In synchronous mode, reaching the current plan's endpoint is the only
+    // cadence gate. Expiring it by age would replan while the robot is still
+    // executing it. Age remains available for continuous mode.
+    if (has_carrot_ && !sync_ && max_age_s_ > 0.0 &&
+        SteadyNow() - carrot_time_s_ > max_age_s_) {
+      has_carrot_ = false;
+    }
+    // Sync (stop-and-go): ask for a plan only once the last one is finished.
+    if (!service_request_ongoing_ && !(sync_ && has_carrot_)) {
+      service_request_ongoing_ = true;
+      std::thread(&CarrotService::RequestCarrotUpdate, this, local_carrot, odom)
+          .detach();
+    }
+    if (!has_carrot_) return false;
+    latest = latest_carrot_plan_;
+    latest_odom = latest_odom_;
+  }
+  // Same transform as TransformCarrot, without waiting for a first carrot.
+  Eigen::Affine2f T_baset0_baset1 =
+      odom.toAffine2f().inverse() * latest_odom.toAffine2f();
+  plan->path.clear();
+  for (const auto& point : latest.path) {
+    plan->path.emplace_back(T_baset0_baset1 * point);
+  }
+  plan->path_idx = plan->path.size() - 1;
+  if (sync_ && !plan->path.empty() &&
+      plan->path.back().norm() <= reach_dist_) {
+    // Plan executed: halt (no carrot) and request the next one.
+    std::lock_guard<std::mutex> lock(mutex_);
+    has_carrot_ = false;
+    return false;
+  }
+  return !plan->path.empty();
 }

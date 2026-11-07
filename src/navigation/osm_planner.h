@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "eigen3/Eigen/Geometry"
@@ -14,7 +15,7 @@
 #include "osrm/osrm.hpp"
 #include "osrm/route_parameters.hpp"
 #include "osrm/status.hpp"
-#include "shared/math/gps_util.h"
+#include "math/gps_util.h"
 
 using Eigen::Vector2d;
 using std::pow;
@@ -82,15 +83,16 @@ class OSMPlanner {
     printf("Planned route\n");
 
     if (status == osrm::Status::Ok) {
-      auto &json_result = result.get<osrm::util::json::Object>();
+      // OSRM 6 results are std::variants.
+      auto &json_result = std::get<osrm::util::json::Object>(result);
       auto &routes =
-          json_result.values["routes"].get<osrm::util::json::Array>();
-      auto &route = routes.values.at(0).get<osrm::util::json::Object>();
+          std::get<osrm::util::json::Array>(json_result.values["routes"]);
+      auto &route = std::get<osrm::util::json::Object>(routes.values.at(0));
       const auto &geometry_encoded =
-          route.values["geometry"].get<osrm::util::json::String>().value;
+          std::get<osrm::util::json::String>(route.values["geometry"]).value;
       path_coordinates = this->DecodePolyline(geometry_encoded);
 
-      // Interpolate additional points to achieve 20-meter spacing
+      // Interpolate at the configured training route spacing (8 m for Memo).
       vector<GPSPoint> dense_path;
 
       // Ensure the first point is exactly the start location
@@ -103,10 +105,11 @@ class OSMPlanner {
 
         // Compute the distance between previous and current points
         auto distance = gpsDistance(prev_point, curr_point);
+        if (distance <= 1e-9) continue;
 
         accumulated_distance += distance;
 
-        // If accumulated distance is 20 meters or more, interpolate a point
+        // Add a point for each full spacing interval along the polyline.
         while (accumulated_distance >= osrm_path_resolution_) {
           double ratio =
               (osrm_path_resolution_ - (accumulated_distance - distance)) /
@@ -124,13 +127,13 @@ class OSMPlanner {
         }
       }
 
-      if (path_coordinates.empty() || dense_path.empty()) {
+      if (path_coordinates.empty()) {
         std::cerr << "Error: No path coordinates found.\n";
         return dense_path;
       }
 
       // Ensure the last point is exactly the end location
-      if (dense_path.back() != path_coordinates.back()) {
+      if (dense_path.empty() || dense_path.back() != path_coordinates.back()) {
         dense_path.push_back(path_coordinates.back());
       }
       return dense_path;

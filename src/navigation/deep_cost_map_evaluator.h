@@ -27,7 +27,7 @@
 
 #include "motion_primitives.h"
 #include "image_based_evaluator.h"
-#include "shared/util/timer.h"
+#include "util/timer.h"
 
 #ifndef DEEP_COST_MAP_EVALUATOR_H
 #define DEEP_COST_MAP_EVALUATOR_H

@@ -34,8 +34,8 @@
 #include "glog/logging.h"
 
 // Project headers.
-#include "shared/math/math_util.h"
-#include "shared/util/timer.h"
+#include "math/math_util.h"
+#include "util/timer.h"
 #include "simple_queue.h"
 
 namespace navigation {

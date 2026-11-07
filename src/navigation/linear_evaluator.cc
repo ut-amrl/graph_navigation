@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "ackermann_motion_primitives.h"
@@ -81,9 +82,37 @@ CONFIG_FLOAT(subopt, "LinearEvaluator.subopt");
 CONFIG_FLOAT(cw_beta, "LinearEvaluator.clearance_weight_beta");
 namespace motion_primitives {
 
+LinearEvaluator::LinearEvaluator(bool require_tracking_config) {
+  if (require_tracking_config &&
+      (!std::isfinite(CONFIG_dw) || CONFIG_dw <= 0.f ||
+       !std::isfinite(CONFIG_cw) || CONFIG_cw < 0.f ||
+       !std::isfinite(CONFIG_cw_beta) || CONFIG_cw_beta < 0.f)) {
+    throw std::invalid_argument("learned tracking requires LinearEvaluator.distance_weight > 0 "
+                                "and finite nonnegative clearance weights in the robot config");
+  }
+}
+
 shared_ptr<PathRolloutBase> LinearEvaluator::FindBest(
     const vector<shared_ptr<PathRolloutBase>> &paths) {
   if (paths.size() == 0) return nullptr;
+
+  if (reference_.Valid()) {
+    shared_ptr<PathRolloutBase> best;
+    float best_cost = std::numeric_limits<float>::infinity();
+    for (const auto& path : paths) {
+      if (path->Length() <= 0.f) continue;
+      const float tracking = navigation::PolylineTrackingError(reference_, path->Length(),
+          [&path](float fraction) { return path->GetIntermediateState(fraction).translation; });
+      // Replace carrot distance and the legacy length reward. The full-horizon
+      // error already penalizes lost progress on obstacle-clipped candidates.
+      const float cost = CONFIG_dw * tracking + ClearanceCost(path);
+      if (cost < best_cost) {
+        best_cost = cost;
+        best = path;
+      }
+    }
+    return best;
+  }
 
   // Check if there is any path with an obstacle-free path from the end to the
   // local target.

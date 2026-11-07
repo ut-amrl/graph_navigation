@@ -34,8 +34,8 @@
 #include "visualization_msgs/Marker.h"
 
 // Project headers.
-#include "shared/math/math_util.h"
-#include "shared/ros/ros_helpers.h"
+#include "math/math_util.h"
+#include "ros/ros_helpers.h"
 #include "simple_queue.h"
 
 #ifndef ACKERMANN_DOMAIN_H

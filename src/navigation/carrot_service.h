@@ -52,12 +52,14 @@ class CarrotService : public CarrotBase {
  public:
   // Constructor
   #ifdef ROS1
-    explicit CarrotService(const std::string& service_name);
+    explicit CarrotService(const std::string& service_name, double max_age_s = 0.0,
+                  bool sync = false, double reach_dist = 0.5);
     ros::NodeHandle nh_;
     ros::ServiceClient service_client_;
   #else
     // For ROS2: accept an existing Node or create your own. Here we assume user passes a Node ptr.
-    CarrotService(const std::string& service_name);
+    CarrotService(const std::string& service_name, double max_age_s = 0.0,
+                  bool sync = false, double reach_dist = 0.5);
     rclcpp::Node::SharedPtr node_;
     rclcpp::Client<amrl_msgs::srv::CarrotPlannerSrv>::SharedPtr service_client_;
   #endif
@@ -66,12 +68,25 @@ class CarrotService : public CarrotBase {
   navigation::CarrotPlan GetCarrot(const Eigen::Vector2f& local_carrot,
                                    const navigation::Odom& odom) override;
 
+  // Non-blocking and task-driven. In continuous mode, a failed reply or an
+  // expired plan clears the carrot. In synchronous mode, the current plan is
+  // retained until its last point is within reach_dist_ of the robot.
+  bool TryGetCarrot(const Eigen::Vector2f& local_carrot,
+                    const navigation::Odom& odom, const std::string& task,
+                    navigation::CarrotPlan* plan) override;
+
  private:
   // Thread-safe shared state
   navigation::CarrotPlan latest_carrot_plan_;
   navigation::Odom latest_odom_;
   bool has_carrot_ = false;
   bool service_request_ongoing_ = false;
+  bool clear_on_failure_ = false;  // set by TryGetCarrot
+  double max_age_s_ = 0.0;         // 0: never; ignored for an active sync plan
+  bool sync_ = false;              // stop-and-go: see NavigationParameters::carrot_sync
+  double reach_dist_ = 0.5;
+  double carrot_time_s_ = 0.0;     // steady-clock time of latest_carrot_plan_
+  std::string request_task_;       // task sent with requests
   std::mutex mutex_;
   std::condition_variable cv_;
 
@@ -92,6 +107,7 @@ class CarrotService : public CarrotBase {
   void TransformCarrot(const navigation::Odom& odom, navigation::CarrotPlan& carrot_plan);
   void RequestCarrotUpdate(const Eigen::Vector2f& local_waypoint,
                            const navigation::Odom& odom);
+  static double SteadyNow();
 };
 
 #endif  // API_CARROT_H

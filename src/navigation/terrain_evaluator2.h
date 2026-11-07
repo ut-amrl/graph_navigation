@@ -82,8 +82,6 @@ class CustomTerrainEvaluator : public TerrainEvaluator {
     //   std::cout << size << " ";
     // }
 
-    // print the min and max
-    std::cout << std::endl;
     // std::cout << "Image min: " << img_tensor.min().item<float>() <<
     // std::endl; std::cout << "Image max: " << img_tensor.max().item<float>()
     // << std::endl;

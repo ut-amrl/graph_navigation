@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "motion_primitives.h"
+#include "polyline_tracking.h"
 
 #ifndef LINEAR_EVALUATOR_H
 #define LINEAR_EVALUATOR_H
@@ -29,6 +30,10 @@
 namespace motion_primitives {
 
 struct LinearEvaluator : PathEvaluatorBase {
+  explicit LinearEvaluator(bool require_tracking_config = false);
+  void SetReferencePath(const std::vector<Eigen::Vector2f>& path, float max_length) override {
+    reference_ = navigation::TrackingPolyline(path, max_length);
+  }
   // Return the best path rollout from the provided set of paths.
   std::shared_ptr<PathRolloutBase> FindBest(
       const std::vector<std::shared_ptr<PathRolloutBase>>& paths) override;
@@ -37,6 +42,9 @@ struct LinearEvaluator : PathEvaluatorBase {
   void SetDistanceWeight(const float& weight);
   void SetFreePathWeight(const float& weight);
   void SetSubOpt(const float& threshold);
+
+ private:
+  navigation::TrackingPolyline reference_;
 };
 
 }  // namespace motion_primitives

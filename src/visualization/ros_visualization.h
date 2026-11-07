@@ -31,7 +31,7 @@
 #include <string>
 #include <cmath>
 #include "navigation/navigation_types.h"
-#include "shared/math/gps_util.h"
+#include "math/gps_util.h"
 #include <type_traits>
 
 // JSON support for GeoJSON (using nlohmann::json)

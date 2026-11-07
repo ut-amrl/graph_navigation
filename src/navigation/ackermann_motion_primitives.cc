@@ -57,6 +57,15 @@ AckermannSampler::AckermannSampler() {}
 
 void AckermannSampler::SetMaxPathLength(ConstantCurvatureArc* path_ptr) {
   ConstantCurvatureArc& path = *path_ptr;
+  if (reference_path_length > 0.f) {
+    const float stopping_dist = Sq(vel.x()) / (2.f * nav_params.linear_limits.max_deceleration);
+    const float horizon = max(reference_path_length, stopping_dist);
+    const float angular_limit = fabs(path.curvature) < kEpsilon
+        ? nav_params.max_free_path_length : CONFIG_max_fov / fabs(path.curvature);
+    path.length = min<float>({horizon, nav_params.max_free_path_length, angular_limit});
+    path.fpl = path.length;
+    return;
+  }
   if (fabs(path.curvature) < kEpsilon) {
     path.length = min(nav_params.max_free_path_length, local_target.x());
     path.fpl = path.length;

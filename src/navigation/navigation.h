@@ -22,6 +22,7 @@
 #include <string>
 
 #include <ctime>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@
 
 // AMRL Specific Libraries
 #include "carrot_service.h"
+#include "waypoint_planner_service.h"
 #include "recovery_service.h"
 #include "config_reader/config_reader.h"
 #include "graph_domain.h"
@@ -41,7 +43,7 @@
 #include "navigation_parameters.h"
 #include "navigation_types.h"
 #include "osm_planner.h"
-#include "shared/math/gps_util.h"
+#include "math/gps_util.h"
 #include "ros_adapter.h"
 #include "state_machine.h"
 
@@ -86,6 +88,11 @@ class Navigation {
   void SetGPSNavGoals(const vector<GPSPoint>& goals);
   void SetNavGoal(const Eigen::Vector2f& loc, float angle);
   void ResetNavGoals();
+  // Text goal: followed through the carrot service alone (no GPS/OSM).
+  // An empty text, "stop" or "halt" clears it; GPS goals and text goals
+  // replace each other.
+  void SetLanguageGoal(const std::string& text);
+  bool LanguageGoalActive();
   void SetOverride(const Eigen::Vector2f& loc, float angle);
   void Resume();
   bool PlanStillValid();
@@ -156,6 +163,8 @@ class Navigation {
   std::vector<Eigen::Vector2f> GetPredictedCloud();
   float GetCarrotDist();
   bool GetCarrotPlan(CarrotPlan &plan);
+  // Latest Memo action result before tracking gates, transformed to current base_link.
+  bool GetRawWaypointPlan(CarrotPlan &plan, double &age_s);
   float GetObstacleMargin();
   bool GetRobotPose(Eigen::Vector3f& pose);
   float GetRobotWidth();
@@ -232,6 +241,8 @@ class Navigation {
   void SetStateMachineConditions();
 
   bool UpdateLocalTarget();
+  bool UpdateExternalLocalTarget();
+  bool UpdateLearnedLocalTarget();
 
   // Current map frame robot location (OdometryCallback).
   Eigen::Vector2f robot_loc_;
@@ -248,6 +259,7 @@ class Navigation {
   // Newest odometry message received.
   Odom initial_odom_msg_;
   Odom latest_odom_msg_;
+  std::chrono::steady_clock::time_point last_odometry_update_;
   std::deque<Odom> odom_history_;
   // Odom latest_odom_msg_;
   // Newest image received.
@@ -266,7 +278,12 @@ class Navigation {
 
   // Local carrot planner
   std::unique_ptr<CarrotBase> carrot_planner_;
+  std::unique_ptr<WaypointPlannerService> waypoint_planner_;
+  uint64_t waypoint_route_revision_ = 0;
   CarrotPlan latest_carrot_plan_;
+  Eigen::Vector2f waypoint_plan_origin_ = Eigen::Vector2f::Zero();
+  std::mutex language_goal_mutex_;
+  std::string language_goal_;
 
   // recovery behavior
   std::unique_ptr<RecoveryServiceBase> recovery_service_;

@@ -25,7 +25,7 @@ enum class FailureStatus {
 class RecoveryServiceBase {
 public:
   RecoveryServiceBase() = default;
-  ~RecoveryServiceBase() = default;
+  virtual ~RecoveryServiceBase() = default;
 
   virtual void Update(std::shared_ptr<motion_primitives::PathRolloutBase> best_path) {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -55,6 +55,17 @@ protected:
   //=============================
   std::mutex mutex_;
 
+};
+
+/// @brief recovery_type = "none": never detects a failure and never recovers. While the carrot is invalid the
+///        state machine stays in kRecovery, which still avoids obstacles.
+class NoRecovery : public RecoveryServiceBase {
+public:
+  FailureStatus DetectFailure(bool) override { return FailureStatus::False; }
+  void ResetRecovery() override {}
+  void Recover() override {}
+  bool IsRecoveryInProgress() override { return false; }
+  bool IsRecoveryTerminated() override { return false; }
 };
 
 /// @brief Concrete class implementing asynchronous calls to

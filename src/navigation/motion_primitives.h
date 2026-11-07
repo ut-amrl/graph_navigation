@@ -118,6 +118,8 @@ struct PathRolloutSamplerBase {
   navigation::NavigationParameters nav_params;
   // Latest image observation.
   cv::Mat image;
+  // Learned-mode common rollout horizon; zero retains the legacy target horizon.
+  float reference_path_length = 0.f;
 };
 
 // Evaluator of path rollout options.
@@ -149,6 +151,8 @@ struct PathEvaluatorBase {
   // Return the best path rollout from the provided set of paths.
   virtual std::shared_ptr<PathRolloutBase> FindBest(
       const std::vector<std::shared_ptr<PathRolloutBase>>& paths) = 0;
+
+  virtual void SetReferencePath(const std::vector<Eigen::Vector2f>&, float) {}
 
   virtual std::vector<float> GetLearnedPathCosts() const {
     return {};  // Empty vector by default

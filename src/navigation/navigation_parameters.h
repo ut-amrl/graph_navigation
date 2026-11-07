@@ -107,6 +107,25 @@ struct NavigationParameters {
 
   std::string evaluator_type;
   std::string carrot_planner_type;
+  // Only used by the learned Memo waypoint planner.
+  std::string waypoint_action_name = "/memo/motion_plan";
+  std::string waypoint_odom_frame = "odom";
+  std::string waypoint_plan_frame = "base_link";
+  double waypoint_timeout_s = 5.0;
+  float waypoint_lookahead_m = 1.0f;
+  float waypoint_goal_tolerance_m = 1.0f;
+  // Topic of text goals (std_msgs/String); empty disables. A text goal is
+  // followed through the carrot service alone, with no GPS goal needed.
+  std::string language_goal_topic;
+  // Seconds before a carrot plan is dropped in continuous mode (0: never).
+  // Synchronous mode retains an active plan until its endpoint is reached.
+  float carrot_max_age_s;
+  // Text-goal plan cadence. false: keep replanning in the background and
+  // follow the newest plan while moving. true: stop-and-go: follow one plan
+  // until its end is within carrot_reach_dist, halt, request the next plan,
+  // and wait for it. Active synchronous plans do not expire by age.
+  bool carrot_sync;
+  float carrot_reach_dist;
   std::string recovery_type;
 
   std::string model_path;

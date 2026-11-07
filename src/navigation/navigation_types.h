@@ -3,7 +3,7 @@
 #include <vector>
 
 #include "eigen3/Eigen/Dense"
-#include "shared/math/gps_util.h"
+#include "math/gps_util.h"
 
 namespace navigation {
 

@@ -32,7 +32,7 @@
 #include "glog/logging.h"
 
 // Project headers.
-#include "shared/math/math_util.h"
+#include "math/math_util.h"
 #include "simple_queue.h"
 #include "vector_map/vector_map.h"
 

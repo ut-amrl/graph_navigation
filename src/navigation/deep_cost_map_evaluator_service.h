@@ -27,7 +27,7 @@
   #include <amrl_msgs/srv/costmap_srv.hpp>  // from ament-based amrl_msgs
 #endif
 
-#include <cv_bridge/cv_bridge.h>
+#include <cv_bridge/cv_bridge.hpp>
 // #include <image_transport/image_transport.h>
 #include <condition_variable>
 #include <memory>
@@ -39,8 +39,8 @@
 #include "motion_primitives.h"
 #include "navigation_parameters.h"
 #include "navigation_types.h"
-#include "shared/util/timer.h"
-#include "shared/math/geometry.h"
+#include "util/timer.h"
+#include "math/geometry.h"
 
 #ifndef DEEP_COST_MAP_EVALUATOR_SERVICE_H
 #define DEEP_COST_MAP_EVALUATOR_SERVICE_H
