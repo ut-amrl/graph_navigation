@@ -94,8 +94,8 @@ function deg2rad(deg)
   };
 
   LinearEvaluator = {
-    distance_weight = 2.0;       -- full-polyline RMS tracking error in learned mode
-    clearance_weight = 6.0;
+    distance_weight = 2.0;       -- legacy carrot scoring; learned mode minimizes full-path ADE
+    clearance_weight = 6.0;      -- legacy carrot scoring; learned mode uses clearance only for ADE ties
     clearance_weight_beta = 5.0;
     free_path_weight = 0.0;      -- no reward for long off-prediction arcs
     subopt = 0.0;

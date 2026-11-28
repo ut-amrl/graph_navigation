@@ -35,6 +35,9 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <atomic>
+#include <thread>
+#include <cstdint>
 #include <vector>
 
 #include "carrot_base.h"    // Your parent class
@@ -64,6 +67,9 @@ class CarrotService : public CarrotBase {
     rclcpp::Client<amrl_msgs::srv::CarrotPlannerSrv>::SharedPtr service_client_;
   #endif
 
+  ~CarrotService() override;
+  void Reset() override;
+
   // Overridden plan function
   navigation::CarrotPlan GetCarrot(const Eigen::Vector2f& local_carrot,
                                    const navigation::Odom& odom) override;
@@ -88,6 +94,9 @@ class CarrotService : public CarrotBase {
   double carrot_time_s_ = 0.0;     // steady-clock time of latest_carrot_plan_
   std::string request_task_;       // task sent with requests
   std::mutex mutex_;
+  uint64_t generation_ = 0;
+  std::atomic<bool> shutting_down_{false};
+  std::thread worker_;
   std::condition_variable cv_;
 
   // Helper for the actual service call (request/response).
@@ -101,12 +110,13 @@ class CarrotService : public CarrotBase {
   );
 
   void processCarrotPath(const carrot_ros::PathMsg& path,
-    const navigation::Odom& odom);
+    const navigation::Odom& odom, uint64_t generation);
 
   // Helper functions
   void TransformCarrot(const navigation::Odom& odom, navigation::CarrotPlan& carrot_plan);
   void RequestCarrotUpdate(const Eigen::Vector2f& local_waypoint,
-                           const navigation::Odom& odom);
+                           const navigation::Odom& odom, uint64_t generation,
+                           const std::string& task);
   static double SteadyNow();
 };
 

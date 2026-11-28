@@ -68,7 +68,7 @@ class TrackingPolyline {
   std::vector<float> arc_;
 };
 
-// RMS position error at matching arc lengths over the entire reference horizon.
+// Average displacement error at matching arc lengths over the reference horizon.
 // A rollout clipped by an obstacle holds its endpoint for the remaining samples,
 // so stopping early cannot win by scoring only an easy short prefix.
 template <typename Sample>
@@ -82,9 +82,9 @@ float PolylineTrackingError(const TrackingPolyline& reference, float rollout_len
     const float distance = reference.Length() * i / steps;
     const Eigen::Vector2f point = sample(std::min(distance / rollout_length, 1.f));
     if (!point.allFinite()) return std::numeric_limits<float>::infinity();
-    error += (point - reference.At(distance)).squaredNorm();
+    error += (point - reference.At(distance)).norm();
   }
-  return std::sqrt(error / (steps + 1));
+  return error / (steps + 1);
 }
 
 }  // namespace navigation

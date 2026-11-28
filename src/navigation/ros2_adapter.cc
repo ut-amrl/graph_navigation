@@ -20,6 +20,9 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <sensor_msgs/msg/point_cloud.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_srvs/srv/set_bool.hpp>
+#include "amrl_msgs/srv/foresight_planner_srv.hpp"
+#include "third_party/nlohmann/json.hpp"
 #include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
@@ -73,6 +76,8 @@
 #include <opencv2/opencv.hpp>
 
 #include "gflags/gflags.h"
+
+DEFINE_bool(interactive_foresight, false, "Use acknowledged interactive-mode ownership and freshness gates");
 
 using namespace std;
 using namespace std::chrono;
@@ -195,6 +200,7 @@ class Ros2AdapterImpl : public RosAdapter {
     setupPublishers();
     setupSubscriptions();
     setupServices();
+    if (FLAGS_interactive_foresight) setupForesight();
   }
 
   rclcpp::Node::SharedPtr GetNodeHandle() {
@@ -219,7 +225,19 @@ class Ros2AdapterImpl : public RosAdapter {
 
       bool nav_succeeded = false;
       if (auto nav = navigation_.lock()) {
-        nav_succeeded = nav->Run(now.seconds(), cmd_vel, cmd_angle_vel);
+        if (!FLAGS_interactive_foresight || (foresight_session_ && ForesightReady()))
+          nav_succeeded = nav->Run(now.seconds(), cmd_vel, cmd_angle_vel);
+        else if (FLAGS_interactive_foresight) {
+          if (foresight_session_) {
+            nav->ResetNavGoals();
+            foresight_session_ = false;
+            foresight_task_.clear();
+            ++foresight_generation_;
+            foresight_started_ = node_->now().seconds();
+          }
+          SendCommand(Vector2f::Zero(), 0.0);
+        }
+        if (FLAGS_interactive_foresight) PublishForesight();
       }
 
       if (auto nav = navigation_.lock()) {
@@ -292,6 +310,90 @@ class Ros2AdapterImpl : public RosAdapter {
   }
 
  private:
+  bool foresight_session_ = false;
+  uint64_t foresight_generation_ = 0;
+  double foresight_started_ = 0.0;
+  double odom_stamp_ = 0.0, image_stamp_ = 0.0;
+  double motion_rx_ = -1e9;
+  std::string foresight_task_;
+  std::unordered_map<std::string, double> laser_stamps_;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr foresight_enable_;
+  rclcpp::Client<amrl_msgs::srv::ForesightPlannerSrv>::SharedPtr foresight_planner_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr foresight_status_;
+  rclcpp::Publisher<Path>::SharedPtr foresight_chunk_;
+
+  static double SteadyTime() {
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+  }
+
+  bool ForesightReady() {
+    const double now = node_->now().seconds();
+    const auto fresh = [now](double stamp) { return stamp > 0 && now - stamp >= -0.1 && now - stamp <= 0.5; };
+    if (!fresh(odom_stamp_) || !fresh(image_stamp_) || !foresight_planner_->service_is_ready()) return false;
+    for (const auto& topic : CONFIG_laser_topics)
+      if (!fresh(laser_stamps_[topic])) return false;
+    return true;
+  }
+
+  void setupForesight() {
+    foresight_status_ = node_->create_publisher<std_msgs::msg::String>("/foresight/navigation_status", 1);
+    foresight_chunk_ = node_->create_publisher<Path>("/foresight/action_chunk", 1);
+    foresight_planner_ = node_->create_client<amrl_msgs::srv::ForesightPlannerSrv>("/legged_deployment/foresight_planner");
+    foresight_enable_ = node_->create_service<std_srvs::srv::SetBool>("/foresight/enable",
+      [this](const std_srvs::srv::SetBool::Request::SharedPtr req,
+             std_srvs::srv::SetBool::Response::SharedPtr res) {
+        if (req->data && !ForesightReady()) {
+          res->success = false;
+          res->message = "Waiting for Foresight and fresh RGB, odometry and scans";
+          return;
+        }
+        auto nav = navigation_.lock();
+        if (!nav) { res->success = false; return; }
+        nav->Enable(false);
+        nav->ResetNavGoals();
+        SendCommand(Vector2f::Zero(), 0.0);
+        foresight_session_ = req->data;
+        foresight_task_.clear();
+        foresight_started_ = node_->now().seconds();
+        ++foresight_generation_;
+        motion_rx_ = -1e9;
+        res->success = true;
+        res->message = std::to_string(foresight_generation_);
+        PublishForesight();
+      });
+  }
+
+  void PublishForesight() {
+    auto nav = navigation_.lock();
+    if (!nav) return;
+    Path chunk;
+    chunk.header.frame_id = "base_link";
+    chunk.header.stamp = rclcpp::Time(static_cast<int64_t>(odom_stamp_ * 1e9));
+    CarrotPlan plan;
+    const bool ready = ForesightReady();
+    if (ready && foresight_session_ && !foresight_task_.empty() && nav->GetCarrotPlan(plan)) {
+      for (const auto& pt : plan.path) {
+        PoseStamped pose;
+        pose.header = chunk.header;
+        pose.pose.position.x = pt.x();
+        pose.pose.position.y = pt.y();
+        pose.pose.orientation.w = 1.0;
+        chunk.poses.push_back(pose);
+      }
+    }
+    foresight_chunk_->publish(chunk);
+    const bool moving = nav->Enabled() && SteadyTime() - motion_rx_ <= 0.5;
+    std_msgs::msg::String status;
+    status.data = nlohmann::json({
+      {"session", foresight_generation_}, {"started", foresight_started_},
+      {"enabled", foresight_session_}, {"ready", ready}, {"task", foresight_task_},
+      {"active_chunk", !chunk.poses.empty()},
+      {"state", !ready ? "unavailable" : !foresight_session_ ? "idle" :
+                 !moving ? "paused" : chunk.poses.empty() ? "planning" : "executing"}
+    }).dump();
+    foresight_status_->publish(status);
+  }
+
   navigation::Odom odom_;
   vector<Vector2f> point_cloud_;
   cv::Mat last_image_;
@@ -462,7 +564,7 @@ class Ros2AdapterImpl : public RosAdapter {
       auto best_option = nav->GetOption();
       for (const auto &o : path_options) {
         visualization::DrawPathOption(o.curvature, o.free_path_length,
-                                      o.clearance, 0x0000FF, false,
+                                      o.clearance, 0x990000FF, false,
                                       local_viz_msg_);
       }
       if (best_option != nullptr) {
@@ -470,8 +572,8 @@ class Ros2AdapterImpl : public RosAdapter {
         path_options.insert(path_options.begin(), best_option_as_option);
       }
       vector<vector<float>> colors(path_options.size(),
-                                   {0.0f, 0.0f, 1.0f, 1.0f});
-      colors[0] = {1.0f, 0.0f, 0.0f, 1.0f};
+                                   {0.0f, 0.0f, 1.0f, 0.6f});
+      if (best_option) colors[0] = {1.0f, 0.0f, 0.0f, 1.0f};
       ros_visualization::PathOptionToMarkerArray(fox_path_pub_, "base_link",
                                                  path_options, colors, false);
       if (best_option != nullptr) {
@@ -605,7 +707,9 @@ class Ros2AdapterImpl : public RosAdapter {
       enabled = nav->Enabled();
     }
 
-    if (!FLAGS_no_joystick && !enabled) {
+    if ((FLAGS_interactive_foresight && (!foresight_session_ || !ForesightReady() ||
+          SteadyTime() - motion_rx_ > 0.5 || !enabled)) ||
+        (!FLAGS_no_joystick && !enabled)) {
       // In original code, if joystick is not used and not enabled, zero out
       // velocity
       drive_msg.twist.linear.x = 0.0;
@@ -794,7 +898,11 @@ class Ros2AdapterImpl : public RosAdapter {
       language_goal_sub_ = node_->create_subscription<std_msgs::msg::String>(
           CONFIG_language_goal_topic, 10,
           [this](const std_msgs::msg::String::SharedPtr msg) {
-            if (auto nav = navigation_.lock()) nav->SetLanguageGoal(msg->data);
+            if (FLAGS_interactive_foresight && !foresight_session_) return;
+            if (auto nav = navigation_.lock()) {
+              nav->SetLanguageGoal(msg->data);
+              if (FLAGS_interactive_foresight) foresight_task_ = msg->data;
+            }
           });
     }
 
@@ -827,6 +935,7 @@ class Ros2AdapterImpl : public RosAdapter {
   /** BEGIN SERVICE FUNCTION IMPLEMENTATIONS **/
   void GPSPlanServiceCb(const GraphNavGPSSrv::Request::SharedPtr request,
                         const GraphNavGPSSrv::Response::SharedPtr response) {
+    if (FLAGS_interactive_foresight) return;
     LOG_INFO("Received GPS service request.");
 
     // Lock the weak pointer to get a shared pointer
@@ -881,12 +990,14 @@ class Ros2AdapterImpl : public RosAdapter {
 
   /** BEGIN CALLBACK FUNCTION IMPLEMENTATIONS **/
   void EnablerCallback(const Bool::SharedPtr msg) {
+    motion_rx_ = SteadyTime();
     if (auto nav = navigation_.lock()) {
       nav->Enable(msg->data);
     }
   }
 
   void OdometryCallback(const Odometry::SharedPtr msg) {
+    odom_stamp_ = to_seconds(msg->header.stamp);
     if (FLAGS_v > 2) {
       printf("Odometry t=%f\n",
              msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9);
@@ -899,6 +1010,7 @@ class Ros2AdapterImpl : public RosAdapter {
   }
 
   void LaserCallback(const LaserScan::SharedPtr msg, const string &topic) {
+    laser_stamps_[topic] = to_seconds(msg->header.stamp);
     vector<Vector2f> point_cloud;
     float angle = msg->angle_min;
     for (size_t i = 0; i < msg->ranges.size(); ++i) {
@@ -919,6 +1031,7 @@ class Ros2AdapterImpl : public RosAdapter {
       cv_bridge::CvImagePtr cv_ptr =
           cv_bridge::toCvCopy(msg, sensor_msgs::image_encodings::BGR8);
       last_image_ = cv_ptr->image;
+      image_stamp_ = to_seconds(msg->header.stamp);
 
       if (auto nav = navigation_.lock()) {
         nav->ObserveImage(last_image_, to_seconds(msg->header.stamp));
@@ -929,6 +1042,7 @@ class Ros2AdapterImpl : public RosAdapter {
   }
 
   void GoToCallback(const PoseStamped::SharedPtr msg) {
+    if (FLAGS_interactive_foresight) return;
     Vector2f loc(msg->pose.position.x, msg->pose.position.y);
     float angle =
         2.0f * atan2(msg->pose.orientation.z, msg->pose.orientation.w);

@@ -98,16 +98,19 @@ shared_ptr<PathRolloutBase> LinearEvaluator::FindBest(
 
   if (reference_.Valid()) {
     shared_ptr<PathRolloutBase> best;
-    float best_cost = std::numeric_limits<float>::infinity();
+    float best_tracking = std::numeric_limits<float>::infinity();
     for (const auto& path : paths) {
       if (path->Length() <= 0.f) continue;
       const float tracking = navigation::PolylineTrackingError(reference_, path->Length(),
           [&path](float fraction) { return path->GetIntermediateState(fraction).translation; });
-      // Replace carrot distance and the legacy length reward. The full-horizon
-      // error already penalizes lost progress on obstacle-clipped candidates.
-      const float cost = CONFIG_dw * tracking + ClearanceCost(path);
-      if (cost < best_cost) {
-        best_cost = cost;
+      if (!std::isfinite(tracking)) continue;
+      // Collision clipping and stopping-distance checks happen in the sampler.
+      // Among feasible rollouts, minimize ADE; an additive clearance cost can
+      // otherwise outweigh a closer match to the prediction. Use clearance only
+      // for exact ties. Full-horizon error penalizes obstacle-clipped prefixes.
+      if (tracking < best_tracking ||
+          (best && tracking == best_tracking && path->Clearance() > best->Clearance())) {
+        best_tracking = tracking;
         best = path;
       }
     }

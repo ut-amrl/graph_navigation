@@ -38,6 +38,20 @@ CarrotService::CarrotService(const std::string& service_name,
   #endif
 }
 
+CarrotService::~CarrotService() {
+  shutting_down_ = true;
+  cv_.notify_all();
+  if (worker_.joinable()) worker_.join();
+}
+
+void CarrotService::Reset() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++generation_;
+  has_carrot_ = false;
+  request_task_.clear();
+  latest_carrot_plan_.path.clear();
+}
+
 // --------------------------------------------------------------------------
 // Step 2: Single method that calls the CarrotPlanner service differently in ROS1 vs. ROS2
 // --------------------------------------------------------------------------
@@ -59,7 +73,14 @@ bool CarrotService::callCarrotPlannerService(
   }
   auto future_result = service_client_->async_send_request(
       std::make_shared<CarrotSrv::Request>(req));
-  auto status = rclcpp::spin_until_future_complete(node_, future_result);
+  auto status = rclcpp::FutureReturnCode::TIMEOUT;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(185);
+  while (!shutting_down_ && rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
+    status = rclcpp::spin_until_future_complete(node_, future_result, std::chrono::milliseconds(100));
+    if (status != rclcpp::FutureReturnCode::TIMEOUT) break;
+  }
+  if (status != rclcpp::FutureReturnCode::SUCCESS)
+    service_client_->remove_pending_request(future_result);
   if (status == rclcpp::FutureReturnCode::SUCCESS) {
     res = *(future_result.get());
     return true;
@@ -71,13 +92,13 @@ bool CarrotService::callCarrotPlannerService(
 }
 
 void CarrotService::processCarrotPath(const carrot_ros::PathMsg& path,
-  const navigation::Odom& odom)
+  const navigation::Odom& odom, uint64_t generation)
 {
   // path is nav_msgs::Path in ROS1 or nav_msgs::msg::Path in ROS2
   if (path.poses.empty()) {
   LOG_ERROR("Carrot planner service returned an empty path");
   std::lock_guard<std::mutex> lock(mutex_);
-  if (clear_on_failure_) has_carrot_ = false;
+  if (generation == generation_ && clear_on_failure_) has_carrot_ = false;
   return;
   }
   navigation::CarrotPlan new_plan;
@@ -88,6 +109,7 @@ void CarrotService::processCarrotPath(const carrot_ros::PathMsg& path,
 
   {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (generation != generation_) return;
   latest_carrot_plan_ = new_plan;
   latest_odom_ = odom;
   carrot_time_s_ = SteadyNow();
@@ -104,7 +126,9 @@ navigation::CarrotPlan CarrotService::GetCarrot(const Eigen::Vector2f& local_way
       service_request_ongoing_ = true;
 
       // Start a thread to request carrot update
-      std::thread(&CarrotService::RequestCarrotUpdate, this, local_waypoint, odom).detach();
+      if (worker_.joinable()) worker_.join();
+      worker_ = std::thread(&CarrotService::RequestCarrotUpdate, this,
+                            local_waypoint, odom, generation_, request_task_);
     }
   }
 
@@ -118,7 +142,8 @@ void CarrotService::TransformCarrot(const navigation::Odom& odom,
                                     navigation::CarrotPlan& carrot_plan) {
   // Block until a carrot exists
   std::unique_lock<std::mutex> lock(mutex_);
-  cv_.wait(lock, [this] { return has_carrot_; });
+  cv_.wait(lock, [this] { return has_carrot_ || shutting_down_; });
+  if (shutting_down_) return;
 
   // Make a local copy of the plan
   navigation::CarrotPlan latest_carrot_plan = latest_carrot_plan_;
@@ -136,7 +161,7 @@ void CarrotService::TransformCarrot(const navigation::Odom& odom,
 }
 
 void CarrotService::RequestCarrotUpdate(const Eigen::Vector2f& local_waypoint,
-  const navigation::Odom& odom)
+  const navigation::Odom& odom, uint64_t generation, const std::string& task)
 {
   try {
     #ifdef ROS1
@@ -148,7 +173,7 @@ void CarrotService::RequestCarrotUpdate(const Eigen::Vector2f& local_waypoint,
     srv.request.carrot.pose.orientation.w = 1.0;
 
     if (callCarrotPlannerService(srv)) {
-      processCarrotPath(srv.response.path, odom);
+      processCarrotPath(srv.response.path, odom, generation);
     } else {
       LOG_ERROR("Failed to call carrot planner service (ROS1)!");
     }
@@ -161,28 +186,25 @@ void CarrotService::RequestCarrotUpdate(const Eigen::Vector2f& local_waypoint,
     req.carrot.pose.position.x = local_waypoint.x();
     req.carrot.pose.position.y = local_waypoint.y();
     req.carrot.pose.orientation.w = 1.0;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      req.task = request_task_;
-    }
+    req.task = task;
 
     if (callCarrotPlannerService(req, res)) {
       bool declined = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        declined = clear_on_failure_ && !res.success.data;
+        declined = generation != generation_ || (clear_on_failure_ && !res.success.data);
       }
       if (!declined) {
-        processCarrotPath(res.path, odom);
+        processCarrotPath(res.path, odom, generation);
       } else {
         // Planner declined (rejected plan, no fresh data, ...).
         std::lock_guard<std::mutex> lock(mutex_);
-        if (clear_on_failure_) has_carrot_ = false;
+        if (generation == generation_ && clear_on_failure_) has_carrot_ = false;
       }
     } else {
       LOG_ERROR("Failed to call carrot planner service (ROS2)!");
       std::lock_guard<std::mutex> lock(mutex_);
-      if (clear_on_failure_) has_carrot_ = false;
+      if (generation == generation_ && clear_on_failure_) has_carrot_ = false;
     }
     #endif
   } catch (const std::exception& e) {
@@ -206,6 +228,7 @@ bool CarrotService::TryGetCarrot(const Eigen::Vector2f& local_carrot,
     clear_on_failure_ = true;
     if (task != request_task_) {
       // New task: plans made for the old one no longer apply.
+      ++generation_;
       request_task_ = task;
       has_carrot_ = false;
     }
@@ -219,8 +242,9 @@ bool CarrotService::TryGetCarrot(const Eigen::Vector2f& local_carrot,
     // Sync (stop-and-go): ask for a plan only once the last one is finished.
     if (!service_request_ongoing_ && !(sync_ && has_carrot_)) {
       service_request_ongoing_ = true;
-      std::thread(&CarrotService::RequestCarrotUpdate, this, local_carrot, odom)
-          .detach();
+      if (worker_.joinable()) worker_.join();
+      worker_ = std::thread(&CarrotService::RequestCarrotUpdate, this,
+                           local_carrot, odom, generation_, request_task_);
     }
     if (!has_carrot_) return false;
     latest = latest_carrot_plan_;

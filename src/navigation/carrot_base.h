@@ -14,6 +14,7 @@ class CarrotBase {
  public:
   // Virtual destructor for proper cleanup of derived classes
   virtual ~CarrotBase() {}
+  virtual void Reset() {}
 
   /**
    * Pure virtual function to be implemented by derived classes.

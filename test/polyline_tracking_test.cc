@@ -39,6 +39,18 @@ int main() {
   Require(following < 1e-5f && shortcut > .2f,
           "same endpoint must not hide deviations from the intervening polyline");
 
+  // ADE and RMS can rank these candidates differently: a short large
+  // deviation has lower mean distance than a persistent smaller deviation.
+  const TrackingPolyline line({{0, 0}, {2, 0}});
+  const float brief_deviation = PolylineTrackingError(line, 2.f,
+      [](float f) { return Vector2f(2.f * f, f > .9f ? 1.f : 0.f); });
+  const float persistent_deviation = PolylineTrackingError(line, 2.f,
+      [](float f) { return Vector2f(2.f * f, .2f); });
+  Require(std::abs(brief_deviation - 2.f / 21.f) < 1e-5f,
+          "tracking error must be mean Euclidean distance, not RMS");
+  Require(brief_deviation < persistent_deviation,
+          "rank candidates by average displacement error");
+
   const TrackingPolyline progressed({{-2, 0}, {-1, 0}, {0, 0}, {1, 1}, {2, 1}}, 1.5f);
   Require(progressed.At(0).norm() < 1e-6f, "trim reference behind current progress");
   Require(std::abs(progressed.Length() - 1.5f) < 1e-5f, "respect common maximum horizon");

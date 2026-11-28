@@ -298,12 +298,14 @@ void Navigation::SetLanguageGoal(const std::string& text) {
     language_goal_ = stop ? "" : t;
   }
   if (stop) {
+    if (carrot_planner_) carrot_planner_->Reset();
     if (waypoint_planner_) waypoint_planner_->Reset();
     latest_carrot_plan_.path.clear();
     printf("Language goal cleared.\n");
     return;
   }
   printf("Language goal: %s\n", t.c_str());
+  if (carrot_planner_) carrot_planner_->Reset();
   if (waypoint_planner_) waypoint_planner_->Reset();
   latest_carrot_plan_.path.clear();
   ++waypoint_route_revision_;
@@ -330,6 +332,7 @@ void Navigation::SetGPSNavGoals(const vector<GPSPoint>& goals) {
     return;
   }
   gps_nav_goals_loc_ = goals;
+  if (carrot_planner_) carrot_planner_->Reset();
   if (waypoint_planner_) waypoint_planner_->Reset();
   latest_carrot_plan_.path.clear();
   ++waypoint_route_revision_;
@@ -350,6 +353,7 @@ bool Navigation::GetNextGPSGoal(gps_util::GPSPoint& goal) {
 }
 
 void Navigation::ResetNavGoals() {
+  if (carrot_planner_) carrot_planner_->Reset();
   if (waypoint_planner_) waypoint_planner_->Reset();
   latest_carrot_plan_.path.clear();
   ++waypoint_route_revision_;
@@ -1404,7 +1408,7 @@ vector<GraphDomain::State> Navigation::GetGlobalPath() {
 
 bool Navigation::GetCarrotPlan(CarrotPlan& plan) {
   if (latest_carrot_plan_.path.empty()) return false;
-  if (waypoint_planner_) {
+  if (waypoint_planner_ || LanguageGoalActive()) {
     plan = latest_carrot_plan_;  // already transformed into the current local frame
     return true;
   }
@@ -1646,6 +1650,7 @@ bool Navigation::UpdateExternalLocalTarget() {
                                      latest_odom_msg_, task, &plan) ||
       plan.path.empty()) {
     local_target_.setZero();
+    latest_carrot_plan_.path.clear();
     return false;
   }
   local_target_ = plan.path[plan.path_idx];

@@ -15,6 +15,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -96,7 +97,7 @@ target_link_libraries(navigation
   glog gflags pthread
 )
 ament_target_dependencies(navigation
-  rclcpp rclcpp_action std_msgs sensor_msgs geometry_msgs nav_msgs visualization_msgs
+  rclcpp rclcpp_action std_msgs std_srvs sensor_msgs geometry_msgs nav_msgs visualization_msgs
   amrl_msgs foxglove_msgs ament_index_cpp cv_bridge tf2 tf2_ros
 )
 # pip torch and libosrm's dependencies live outside the default library path.
@@ -119,10 +120,23 @@ install(CODE "
 
 if(BUILD_TESTING)
   enable_testing()
+  add_executable(carrot_service_test test/carrot_service_test.cc src/navigation/carrot_service.cc)
+  ament_target_dependencies(carrot_service_test rclcpp amrl_msgs nav_msgs)
+  target_link_libraries(carrot_service_test ${amrl_shared_lib_LIBRARIES} ${OpenCV_LIBS} gflags glog pthread)
+  add_test(NAME carrot_service_test COMMAND carrot_service_test)
+  set_tests_properties(carrot_service_test PROPERTIES TIMEOUT 20)
   add_executable(waypoint_plan_test test/waypoint_plan_test.cc)
   add_test(NAME waypoint_plan_test COMMAND waypoint_plan_test)
   add_executable(polyline_tracking_test test/polyline_tracking_test.cc)
   add_test(NAME polyline_tracking_test COMMAND polyline_tracking_test)
+  add_executable(linear_evaluator_test test/linear_evaluator_test.cc
+                 src/navigation/linear_evaluator.cc
+                 src/navigation/ackermann_motion_primitives.cc
+                 src/navigation/constant_curvature_arcs.cc
+                 src/navigation/motion_primitives.cc)
+  target_link_libraries(linear_evaluator_test ${OpenCV_LIBS} ${LUA_LIBRARIES} gflags glog pthread)
+  add_test(NAME linear_evaluator_test COMMAND linear_evaluator_test
+           "${CMAKE_CURRENT_SOURCE_DIR}/config/navigation_spot.lua")
   add_executable(waypoint_planner_service_test test/waypoint_planner_service_test.cc
                  src/navigation/waypoint_planner_service.cc)
   ament_target_dependencies(waypoint_planner_service_test rclcpp rclcpp_action amrl_msgs)
