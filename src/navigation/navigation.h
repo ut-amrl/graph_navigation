@@ -280,6 +280,8 @@ class Navigation {
   std::unique_ptr<CarrotBase> carrot_planner_;
   std::unique_ptr<WaypointPlannerService> waypoint_planner_;
   uint64_t waypoint_route_revision_ = 0;
+  double waypoint_gps_stamp_ = -1.0;
+  Eigen::Affine2f waypoint_T_odom_map_ = Eigen::Affine2f::Identity();
   CarrotPlan latest_carrot_plan_;
   Eigen::Vector2f waypoint_plan_origin_ = Eigen::Vector2f::Zero();
   std::mutex language_goal_mutex_;

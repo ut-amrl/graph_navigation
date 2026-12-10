@@ -1665,24 +1665,36 @@ bool Navigation::UpdateLearnedLocalTarget() {
     task = language_goal_;
   }
   nav_msgs::msg::Path route;
+  geometry_msgs::msg::TransformStamped route_to_odom;
   geometry_msgs::msg::PoseStamped goal;
   goal.header.frame_id = params_.waypoint_odom_frame;
   goal.pose.orientation.w = 1.0;
   route.header.frame_id = params_.waypoint_odom_frame;
-  // Stable for the life of the route: deployment uses this identity to retain
-  // progress through loops. Per-request odometry transforms do not reset it.
-  route.header.stamp.sec = static_cast<int32_t>(waypoint_route_revision_ / 1000000000ULL);
-  route.header.stamp.nanosec = static_cast<uint32_t>(waypoint_route_revision_ % 1000000000ULL);
   if (task.empty()) {
     if (gps_nav_goals_loc_.empty() || !gps_initialized_ || odom_history_.empty()) return false;
     ReplanAndSetNextNavGoal(false);
-    // GPS map coordinates -> odom, synchronized to the GPS observation rather
-    // than treating latitude/longitude or map coordinates as robot-local xy.
-    Eigen::Affine2f T_base_map, T_base_odom;
-    GetCompensatedOdomUTMTransform(T_base_map, T_base_odom);
-    const Eigen::Affine2f T_map_odom = T_base_odom * T_base_map.inverse();
+    // Send stable map vertices and their GPS-time placement separately. Memo
+    // caches each placement; a later GPS correction must not move an old route
+    // snapshot or a predicted local plan. Local plan tracking below uses odom only.
+    if (waypoint_gps_stamp_ != robot_gps_loc_.time) {
+      Eigen::Affine2f T_base_map, T_base_odom;
+      GetCompensatedOdomUTMTransform(T_base_map, T_base_odom);
+      waypoint_T_odom_map_ = T_base_odom * T_base_map.inverse();
+      waypoint_gps_stamp_ = robot_gps_loc_.time;
+    }
+    const auto& T_odom_map = waypoint_T_odom_map_;
+    route.header.frame_id = "memo_gps_map";
+    route.header.stamp = rclcpp::Time(static_cast<int64_t>(std::llround(robot_gps_loc_.time * 1e9)));
+    route_to_odom.header.frame_id = params_.waypoint_odom_frame;
+    route_to_odom.header.stamp = route.header.stamp;
+    route_to_odom.child_frame_id = route.header.frame_id;
+    route_to_odom.transform.translation.x = T_odom_map.translation().x();
+    route_to_odom.transform.translation.y = T_odom_map.translation().y();
+    const float map_yaw = std::atan2(T_odom_map.linear()(1, 0), T_odom_map.linear()(0, 0));
+    route_to_odom.transform.rotation.z = std::sin(map_yaw * .5f);
+    route_to_odom.transform.rotation.w = std::cos(map_yaw * .5f);
     for (const auto& gps : gps_nav_goals_loc_) {
-      const Vector2f point = T_map_odom * gps_translator_.GpsToGlobalCoord(gps).cast<float>();
+      const Eigen::Vector2f point = gps_translator_.GpsToGlobalCoord(gps).cast<float>();
       geometry_msgs::msg::PoseStamped pose;
       pose.header = route.header;
       pose.pose.position.x = point.x();
@@ -1697,7 +1709,7 @@ bool Navigation::UpdateLearnedLocalTarget() {
     goal.header.frame_id = params_.waypoint_plan_frame;
     goal.pose.position.x = params_.carrot_dist;
   }
-  waypoint_planner_->RequestPlan(goal, route, task);
+  waypoint_planner_->RequestPlan(goal, route, task, waypoint_route_revision_, route_to_odom);
   WaypointPlan original;
   if (!waypoint_planner_->GetPlan(&original)) {
     latest_carrot_plan_.path.clear();

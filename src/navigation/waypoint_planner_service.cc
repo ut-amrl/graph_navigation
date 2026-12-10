@@ -44,13 +44,16 @@ WaypointPlannerService::~WaypointPlannerService() {
 }
 
 void WaypointPlannerService::RequestPlan(const geometry_msgs::msg::PoseStamped& goal,
-    const nav_msgs::msg::Path& route, const std::string& task) {
+    const nav_msgs::msg::Path& route, const std::string& task, uint64_t route_id,
+    const geometry_msgs::msg::TransformStamped& route_to_odom) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (busy_ || stopping_) return;
   Action::Goal request;
   request.goal = goal;
   request.route = route;
   request.task = task;
+  request.route_id = route_id;
+  request.route_to_odom = route_to_odom;
   // Zero stamp selects the latest camera observation, not the request-time pose.
   pending_ = std::move(request);
   busy_ = true;

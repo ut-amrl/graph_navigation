@@ -51,6 +51,10 @@ int main(int argc, char** argv) {
       [&](const rclcpp_action::GoalUUID&, std::shared_ptr<const Action::Goal> goal) {
         Require(goal->task == "follow route", "task not forwarded");
         Require(goal->route.poses.size() == 2, "route not forwarded");
+        Require(goal->route_id == 7 && goal->route_to_odom.header.frame_id == "odom" &&
+                goal->route_to_odom.child_frame_id == "memo_gps_map" &&
+                goal->route_to_odom.header.stamp.sec == 99 &&
+                goal->route_to_odom.transform.translation.y == 3., "GPS placement metadata not forwarded");
         Require(goal->stamp.sec == 0, "request must select latest observation");
         ++requests;
         return reject ? rclcpp_action::GoalResponse::REJECT : rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -76,18 +80,25 @@ int main(int argc, char** argv) {
     Client client("/test/memo/motion_plan", .3, "odom", "base_link");
     geometry_msgs::msg::PoseStamped goal;
     nav_msgs::msg::Path route;
-    route.header.frame_id = "odom";
+    route.header.frame_id = "memo_gps_map";
     route.poses.resize(2);
+    geometry_msgs::msg::TransformStamped placement;
+    placement.header.frame_id = "odom";
+    placement.header.stamp.sec = 99;
+    placement.child_frame_id = "memo_gps_map";
+    placement.transform.translation.y = 3.;
+    placement.transform.rotation.w = 1.;
+    auto request_plan = [&] { client.RequestPlan(goal, route, "follow route", 7, placement); };
     navigation::WaypointPlan plan;
     Require(Until([&] {
-      client.RequestPlan(goal, route, "follow route");
+      request_plan();
       return client.GetPlan(&plan);
     }), "no action result received");
     Require(plan.stamp == 100. && plan.image_pose.translation().x() == 3.f &&
             plan.points[0].x() == 2.f, "observation timestamp/pose/waypoints not cached");
     hold = true;
     Require(Until([&] {
-      client.RequestPlan(goal, route, "follow route");
+      request_plan();
       std::lock_guard<std::mutex> lock(mutex);
       return bool(held);
     }), "no in-flight goal");
@@ -101,20 +112,20 @@ int main(int argc, char** argv) {
     stamp = 102;
     hold = false;
     Require(Until([&] {
-      client.RequestPlan(goal, route, "follow route");
+      request_plan();
       return client.GetPlan(&plan) && plan.stamp == 102.;
     }), "old mission reply was not discarded or new mission failed");
     reject = true;
     const int before = requests;
     Require(Until([&] {
-      client.RequestPlan(goal, route, "follow route");
+      request_plan();
       return requests > before;
     }), "rejected request never sent");
     Require(client.GetPlan(&plan) && plan.stamp == 102., "rejection erased last successful plan");
     reject = false;
     hold = true;
     Require(Until([&] {
-      client.RequestPlan(goal, route, "follow route");
+      request_plan();
       return cancellations > 0;
     }), "timed-out action was not canceled");
     std::cout << "Action transport, stamped cache, mission reset, rejection, and timeout passed\n";

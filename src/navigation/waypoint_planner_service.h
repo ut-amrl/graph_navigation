@@ -28,7 +28,9 @@ class WaypointPlannerService {
   // Non-blocking: at most one action in flight. The last successful plan stays
   // available while the next request runs; navigation enforces observation age.
   void RequestPlan(const geometry_msgs::msg::PoseStamped& goal,
-                   const nav_msgs::msg::Path& route, const std::string& task);
+                   const nav_msgs::msg::Path& route, const std::string& task,
+                   uint64_t route_id = 0,
+                   const geometry_msgs::msg::TransformStamped& route_to_odom = {});
   bool GetPlan(WaypointPlan* plan);
   // Mission changes invalidate cached and in-flight results.
   void Reset();

@@ -37,7 +37,8 @@ if nodes != [('gps_memo_pipeline_test', '/')]:
     raise RuntimeError('Test ROS domain 89 must be empty; found: ' + repr(nodes))
 state = dict(enabled=False, age=0.05, requests=0, overlay=0, speed=0., commands=0,
              route_points=0, mission=None, short=False, raw_points=0, stale_raw_points=0,
-             prediction_end=None, labels=0, curvature=0., blocked=False, yaw_rate=0., forward=0.)
+             prediction_end=None, labels=0, curvature=0., blocked=False, yaw_rate=0., forward=0.,
+             gps_offset_lon=0., route_id=None, map_vertices=None, route_placement=None)
 odom_pub = node.create_publisher(Odometry, '/odometry', 10)
 gps_pub = node.create_publisher(GPSMsg, '/phone/gps_heading', 10)
 scan_pub = node.create_publisher(LaserScan, '/scan', 10)
@@ -54,7 +55,7 @@ def sensors():
     odom_pub.publish(odom)
     gps = GPSMsg()
     gps.header.stamp = stamp
-    gps.latitude, gps.longitude, gps.heading = 30.2882, -97.7381, 0.
+    gps.latitude, gps.longitude, gps.heading = 30.2882, -97.7381 + state['gps_offset_lon'], 0.
     gps_pub.publish(gps)
     scan = LaserScan()
     scan.header.stamp = stamp
@@ -73,10 +74,23 @@ timer = node.create_timer(.02, sensors)
 def plan(handle):
     state['requests'] += 1
     state['route_points'] = len(handle.request.route.poses)
-    assert handle.request.route.header.frame_id == 'odom'
+    assert handle.request.route.header.frame_id == 'memo_gps_map'
+    placement = handle.request.route_to_odom
+    assert placement.header.frame_id == 'odom' and placement.child_frame_id == 'memo_gps_map'
+    assert placement.header.stamp == handle.request.route.header.stamp
+    assert handle.request.route_id > 0
+    vertices = [(p.pose.position.x, p.pose.position.y) for p in handle.request.route.poses]
+    if state['route_id'] is None:
+        state['route_id'], state['map_vertices'] = handle.request.route_id, vertices
+    assert handle.request.route_id == state['route_id'] and vertices == state['map_vertices']
+    t, r = placement.transform.translation, placement.transform.rotation
+    state['route_placement'] = (t.x, t.y)
+    yaw = 2 * math.atan2(r.z, r.w)
     for pose in handle.request.route.poses:
         assert math.isfinite(pose.pose.position.x) and math.isfinite(pose.pose.position.y)
-        assert math.hypot(pose.pose.position.x - 12., pose.pose.position.y + 4.) < 200.
+        x, y = pose.pose.position.x, pose.pose.position.y
+        odom_x, odom_y = math.cos(yaw)*x - math.sin(yaw)*y + t.x, math.sin(yaw)*x + math.cos(yaw)*y + t.y
+        assert math.hypot(odom_x - 12., odom_y + 4.) < 200.
     reply = MemoMotionPlan.Result()
     stamp_ns = node.get_clock().now().nanoseconds - int(state['age'] * 1e9)
     reply.image_stamp.sec, reply.image_stamp.nanosec = divmod(stamp_ns, 10**9)
@@ -157,6 +171,13 @@ with tempfile.TemporaryFile(mode='w+') as log:
         assert state['speed'] == 0., state
         print('GPS route -> Memo action result -> 15 viewer line segments: PASS', flush=True)
         print('Autonomy disabled -> zero command: PASS', flush=True)
+        before_requests, before_placement = state['requests'], state['route_placement']
+        state['gps_offset_lon'] = .00005
+        wait(lambda: state['requests'] > before_requests + 2 and
+             math.dist(before_placement, state['route_placement']) > 1.)
+        assert abs(state['prediction_end'] - 3.2) < .01
+        state['gps_offset_lon'] = 0.
+        print('GPS correction updates route placement without moving the odometry-tracked plan: PASS', flush=True)
         state['enabled'] = True
         wait(lambda: state['speed'] > 0.)
         print('Autonomy enabled -> controller follows Memo plan:', state, flush=True)
